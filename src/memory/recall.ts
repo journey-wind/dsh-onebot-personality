@@ -24,6 +24,8 @@ export interface RecallEvidence {
   readonly version: number;
   readonly docId: string;
   readonly kind: MemoryVersion['kind'];
+  /** Freshness is advisory, never an authorization grant. Missing on older test/adaptor evidence. */
+  readonly freshness?: MemoryVersion['freshness'];
   /** Plain text, never a fact JSON codec. Snippets are exact UTF-16 slices of verified text. */
   readonly text: string;
   readonly provenance: Provenance;
@@ -358,7 +360,9 @@ export class RecallEngine {
         const evidenceId = 'ev-' + createHash('sha256').update(JSON.stringify([memory.memoryId, memory.version,
           document.docId, document.hash, window.start, window.end]), 'utf8').digest('hex');
         const candidate: RecallEvidence = { evidenceId, memoryId: memory.memoryId, version: memory.version,
-          docId: document.docId, kind: memory.kind, text: window.text, provenance, score: item.score,
+          docId: document.docId, kind: memory.kind,
+          freshness: this.repository.read().memories[key(memory)]!.freshness,
+          text: window.text, provenance, score: item.score,
           lanes: [...item.lanes], contentHash: memory.contentHash,
           ...(verifiedInterval(memory) ? {
             ...(memory.eventStart === undefined ? {} : { eventStart: memory.eventStart }),
@@ -370,7 +374,7 @@ export class RecallEngine {
       }
     }
     const payload = modelPayload(evidence, memories);
-    check(); // After all awaits and all formatting, no stale evidence crosses the return boundary.
+    check(); // Hard-invalid evidence never crosses the return boundary; pending_refresh remains readable.
     this.policy.authorizeDocuments(scope, selectedIds, documents);
     return freezeDeep({ ...payload, scope, mode: 'local-lexical', estimatedTokens: tokenCost(payload), tokenBudget, candidateCount: pool.length });
   }

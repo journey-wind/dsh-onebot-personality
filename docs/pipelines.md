@@ -38,6 +38,15 @@
 - 完整 stop 的纯文本 reply 才能进入 Outbox。超时、max-tokens、不完整和虚假规范引用不发送半成品，也不自动换另一模型。当前消息不通过截断冒充容纳成功。
 - 同 job 调用 single-flight；已 generating/prepared/terminal 的 job 不自动重放。实际入队到执行的整个在线时限包含排队。
 
+## 摘要新鲜度与安全有效性
+
+- `MemoryVersion.freshness` 为 `fresh` / `pending_refresh`，只表达摘要覆盖情况，不授予读取权限。对应 scope/template 的 `dirtyRevision > memory.coveredRevision` 时为待刷新；有覆盖记录时由持久修订推导，避免字段与刷新队列漂移。
+- 普通新事实只将该 scope 的 active observation/mental-model 标为 `pending_refresh`，保留旧正文、有效版本及可读性；原阈值、防抖、checkpoint/CAS 和重试机制仍负责刷新。刷新失败不禁用旧摘要，任务达到 dead-letter 后仍需管理员显式重试，不承诺无限自动重试。
+- `stale` 保留为硬失效标记；撤权、遗忘、删除、来源代次、配置、成员身份、owner、deadline 与精确 active-version 检查不放宽。待刷新不能覆盖这些检查。旧库缺少 freshness 字段可读取并按覆盖修订补齐，但既有 `stale=true` 不会被自动清除或冒认为软失效。
+- 近期助手历史与召回证据向在线阶段传递 freshness，每个阶段重新观察其完整依赖的新鲜度。最终系统提示明确待刷新摘要不能当作最新结论，新原始陈述与矛盾须保留；这不是自然语言真实性保证。
+- 为保护已读取旧版本的在线回复，派生版本替换在同一个提交事务内避让同 bank、未到 deadline 的 pending/generating/prepared/sending 回复，包括读取后尚未 track 依赖的窗口。保存好的候选以 `DispatchDeferred` 让出，不占用提交屏障等待、不消耗失败重试额度；读者结束后复用 checkpoint 与已结算知识写，若事实变化则走原 CAS 重算。
+- 这是短期推迟发布的版本固定方式，不是开放 superseded 版本读取。新摘要切换仍然原子进行，过期排队回复不会永久阻止发布；持续在线压力可能延迟刷新发布。未增加失败自动重发或 QQ 兜底提示。
+
 ## 生命周期与待接入事项
 
 组合层必须把同一个停止信号放进模型阶段和 Outbox.authorizeReply 的 `validateLive`，不能仅中断在线函数却让发送器继续提交。每段仍须 forced membership＋共享提交屏障，已提交网络不可撤回。

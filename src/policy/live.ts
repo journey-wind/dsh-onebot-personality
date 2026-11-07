@@ -26,6 +26,7 @@ export interface RecentWindowEntry {
   readonly messageKey: string;
   readonly segmentId?: string;
   readonly provenance: Provenance;
+  readonly freshness: MemoryVersion['freshness'];
 }
 interface Capture {
   readonly messageKey: string;
@@ -89,7 +90,7 @@ function metadataCopy(memory: MemoryVersion): MemoryVersion {
     personalityId: memory.personalityId, bankKey: memory.bankKey, kind: memory.kind,
     provenance: projectClosure(memory.provenance), contentHash: memory.contentHash, writeIntentId: memory.writeIntentId,
     state: memory.state, vectorState: memory.vectorState, active: memory.active, tombstoned: memory.tombstoned,
-    stale: memory.stale, createdAt: memory.createdAt, entities: [...memory.entities],
+    stale: memory.stale, freshness: memory.freshness, createdAt: memory.createdAt, entities: [...memory.entities],
     ...(memory.docId === undefined ? {} : { docId: memory.docId }),
     ...(memory.eventStart === undefined ? {} : { eventStart: memory.eventStart }),
     ...(memory.eventEnd === undefined ? {} : { eventEnd: memory.eventEnd }),
@@ -141,6 +142,8 @@ export class LivePolicy {
   }
 
   private active(memory: MemoryVersion, state: Readonly<ControlState>, bankKey: string): boolean {
+    // pending_refresh is readable. stale remains a HARD invalidation and must never
+    // be bypassed by freshness, a captured scope, or a completed model response.
     const bank = state.banks[bankKey];
     return !!bank && bank.state === 'ready' && !!bank.baseId && memory.bankKey === bankKey
       && memory.botId === bank.botId && memory.personalityId === bank.personalityId
@@ -535,8 +538,10 @@ export class LivePolicy {
       const size = Buffer.byteLength(text, 'utf8');
       if (bytes + size > maxBytes) continue;
       bytes += size;
+      const freshness = item.provenance.dependencyVersions.some(dep =>
+        state.memories[memoryVersionKey(dep.memoryId, dep.version)]?.freshness === 'pending_refresh') ? 'pending_refresh' : 'fresh';
       result.push(freezeDeep<RecentWindowEntry>({ role: item.segmentId === undefined ? 'user' : 'assistant', text, messageKey: item.message.key,
-        ...(item.segmentId === undefined ? {} : { segmentId: item.segmentId }), provenance: projectClosure(item.provenance) }));
+        ...(item.segmentId === undefined ? {} : { segmentId: item.segmentId }), provenance: projectClosure(item.provenance), freshness }));
     }
     this.check(capture);
     return Object.freeze(result.reverse());

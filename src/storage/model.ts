@@ -124,6 +124,8 @@ export const memorySchema = z.object({
   vectorState: z.enum(['not_requested', 'pending', 'ready', 'failed', 'unknown']),
   docId: key.optional(), text: z.string().max(131072).optional(),
   active: z.boolean(), tombstoned: z.boolean(), stale: z.boolean(),
+  /** Soft freshness only; legacy hard stale/tombstone flags remain authoritative. */
+  freshness: z.enum(['fresh', 'pending_refresh']).default('fresh'),
   createdAt: timestamp, eventStart: eventTimestamp.optional(), eventEnd: eventTimestamp.optional(),
   supersedes: dependencySchema.optional(), templateId: key.optional(), coveredRevision: count.optional(),
   entities: z.array(key).max(128), scopeKey: key.optional(), generatedAt: timestamp.optional(),

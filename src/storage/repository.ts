@@ -394,6 +394,17 @@ export function validateControlInvariants(state: ControlState): void {
 function checkedControl(input: unknown): ControlState {
   try {
     const state = controlSchema.parse(input);
+    // Freshness is a projection of coverage, not an independently trusted permission.
+    // Also hydrate old records that predate the field. Never reinterpret/clear a legacy
+    // stale flag: old hard invalidation and deletion history remain fail-closed.
+    const dirty = new Map(Object.values(state.refresh).filter(row => row.scopeKey !== undefined)
+      .map(row => [JSON.stringify([row.bankKey, row.scopeKey, row.templateId]), row.dirtyRevision]));
+    for (const memory of Object.values(state.memories)) {
+      if ((memory.kind !== 'observation' && memory.kind !== 'mental-model') || memory.coveredRevision === undefined
+        || memory.scopeKey === undefined || memory.templateId === undefined) continue;
+      const revision = dirty.get(JSON.stringify([memory.bankKey, memory.scopeKey, memory.templateId]));
+      if (revision !== undefined) memory.freshness = memory.coveredRevision < revision ? 'pending_refresh' : 'fresh';
+    }
     validateControlInvariants(state);
     return state;
   } catch (error) {
@@ -500,7 +511,7 @@ export class ControlRepository {
     for (const dependency of provenance.dependencyVersions) {
       const versionKey = memoryVersionKey(dependency.memoryId, dependency.version);
       const memory = state.memories[versionKey];
-      if (!memory || !memory.active || memory.tombstoned || memory.state !== 'active'
+      if (!memory || !memory.active || memory.tombstoned || memory.stale || memory.state !== 'active'
         || state.activeMemory[memory.memoryId] !== versionKey || memory.botId !== guard.botId || memory.personalityId !== guard.personalityId) {
         throw new StorageError('dependency-version-invalid');
       }

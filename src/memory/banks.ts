@@ -1,4 +1,5 @@
 import { fingerprint } from '../llm/routes.js';
+import { DispatchDeferred } from '../llm/calls.js';
 import { ControlRepository } from '../storage/repository.js';
 import type { ContentGuard } from '../storage/repository.js';
 import { memoryVersionKey } from '../storage/model.js';
@@ -196,7 +197,7 @@ export class BankCoordinator {
       draft.memories[memoryVersionKey(input.memoryId, version)] = {
         memoryId: input.memoryId, version, botId: bank.botId, personalityId: bank.personalityId, bankKey: input.bankKey,
         kind: input.kind, provenance: encoded.header.provenance, contentHash: encoded.hash, writeIntentId: intentId,
-        state: 'planned', vectorState: 'unknown', text: encoded.text, active: false, tombstoned: false, stale: false, createdAt: this.now(),
+        state: 'planned', vectorState: 'unknown', text: encoded.text, active: false, tombstoned: false, stale: false, freshness: 'fresh', createdAt: this.now(),
         ...(active ? { supersedes: { memoryId: active.memoryId, version: active.version } } : {}),
         ...(input.templateId === undefined ? {} : { templateId: input.templateId }),
         ...(input.coveredRevision === undefined ? {} : { coveredRevision: input.coveredRevision }),
@@ -342,12 +343,24 @@ export class BankCoordinator {
         this.queueMaintenance(draft, 'cleanup', plan.bankKey, plan.intentId, intent.docIds);
         return true;
       }
+      // A refresh is a soft freshness change, not permission to revoke an online input.
+      // Serialize publication with ingress/online commits, including the read-before-track
+      // window where the reader has not persisted its selected dependency versions yet.
+      // Yield without holding the barrier or spending failure retries; the saved candidate
+      // and settled knowledge write are reused when the reader finishes (or expires).
+      if (active && (memory.kind === 'observation' || memory.kind === 'mental-model')) {
+        const now = this.now();
+        if (Object.values(draft.replies).some(reply => reply.bankKey === plan.bankKey
+          && ['pending', 'generating', 'prepared', 'sending'].includes(reply.state) && reply.deadlineAt > now)) {
+          throw new DispatchDeferred('retain', now + 1000);
+        }
+      }
       if (active) {
         active.active = false; active.state = 'superseded';
         const previousIntent = draft.intents[active.writeIntentId];
         if (previousIntent?.docIds.length) this.queueMaintenance(draft, 'cleanup', plan.bankKey, previousIntent.intentId, previousIntent.docIds);
       }
-      memory.state = 'active'; memory.active = true; memory.stale = false;
+      memory.state = 'active'; memory.active = true; memory.stale = false; memory.freshness = 'fresh';
       intent.state = 'active'; draft.activeMemory[plan.memoryId] = memoryVersionKey(plan.memoryId, plan.version);
       bank.revision = next(bank.revision);
       return false;

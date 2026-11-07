@@ -10,9 +10,10 @@ import { DERIVED_TEMPLATES, MENTAL_TEMPLATES, DerivedManager, derivedScopeKey, v
 import type { DerivedEvidence, DerivedManagerOptions } from '../src/memory/derived.js';
 import { KnowledgeAdapter } from '../src/memory/knowledge.js';
 import { RetainWorker } from '../src/memory/retain.js';
+import { LivePolicy } from '../src/policy/live.js';
 import { RetainTaskQueue } from '../src/runtime/tasks.js';
 import type { TaskLease } from '../src/runtime/tasks.js';
-import { memoryVersionKey } from '../src/storage/model.js';
+import { memorySchema, memoryVersionKey } from '../src/storage/model.js';
 import type { ExtractedFact, MemoryVersion, Provenance, TaskRecord } from '../src/storage/model.js';
 import { ControlRepository } from '../src/storage/repository.js';
 import { InMemoryKnowledge, ManualDeadlines } from './helpers/knowledge.js';
@@ -81,6 +82,11 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 const derivedCalls = (f: Fixture) => f.model.calls.filter(call => call.input.evidence);
 const derivedMemories = (f: Fixture) => Object.values(f.runtime.repository.read().memories)
   .filter(memory => memory.active && (memory.kind === 'observation' || memory.kind === 'mental-model'));
+function policyFor(f: Fixture): LivePolicy {
+  return new LivePolicy(f.runtime.repository, { readConfiguration: () => f.runtime.current, now: () => f.runtime.now,
+    onebot: { identity: { selfId: '100', connectionEpoch: 'epoch-1' },
+      getGroupMemberInfo: async () => { throw new Error('same-group scope must not query membership'); } } });
+}
 async function due(f: Fixture, limit = 1): Promise<TaskLease> {
   f.runtime.advance(60_000); assert.equal(await f.manager().enqueueDue(limit), limit);
   const lease = await f.queue.claimNext(); assert.ok(lease); return lease;
@@ -226,7 +232,7 @@ test('one observation and three fixed mental templates use only original retain 
   const memories = derivedMemories(f); assert.equal(memories.length, 4);
   assert.deepEqual(memories.map(memory => memory.templateId).sort(), [...DERIVED_TEMPLATES].sort());
   for (const memory of memories) {
-    assert.equal(memory.coveredRevision, 1); assert.equal(memory.stale, false); assert.ok(memory.scopeKey);
+    assert.equal(memory.coveredRevision, 1); assert.equal(memory.stale, false); assert.equal(memory.freshness, 'fresh'); assert.ok(memory.scopeKey);
     assert.equal(memory.generatedAt, f.runtime.now); assert.ok(memory.provenance.dependencyVersions.length > 0);
     assert.match(memory.text!, /宿主独立世界证据数：1/);
   }
@@ -236,16 +242,137 @@ test('one observation and three fixed mental templates use only original retain 
   assert.equal(Object.values(f.runtime.repository.read().tasks).filter(task => task.templateId).every(task => task.state === 'done' && task.stage === 'done'), true);
 });
 
-test('new facts stale only the exact affected source scope, never every model in the bank', async () => {
+test('new facts mark only exact-scope summaries pending_refresh and leave active versions readable', async () => {
   const f = await fixture(); await f.retain(); const first = await due(f, 4); await f.manager().run(first);
   for (let index = 0; index < 3; index++) { const lease = await f.queue.claimNext(); assert.ok(lease); await f.manager().run(lease); }
+  const originalPointers = { ...f.runtime.repository.read().activeMemory };
   await f.retain('另一群喜欢咖啡', { group_id: '301' });
-  assert.equal(derivedMemories(f).every(memory => !memory.stale), true);
+  assert.equal(derivedMemories(f).every(memory => !memory.stale && memory.freshness === 'fresh'), true);
   const oldRows = Object.values(f.runtime.repository.read().refresh).filter(row => row.coveredRevision === 1);
   assert.equal(oldRows.length, 4); assert.equal(oldRows.every(row => row.dirtyRevision === 1), true);
-  await f.retain('原群改变偏好');
-  assert.equal(derivedMemories(f).every(memory => memory.stale), true);
+  const current = await f.retain('原群改变偏好');
+  const policy = policyFor(f); const scope = await policy.captureScope(current.messageKey!);
+  const candidates = policy.candidates(scope);
+  for (const memory of derivedMemories(f)) {
+    assert.equal(memory.stale, false); assert.equal(memory.freshness, 'pending_refresh');
+    assert.equal(f.runtime.repository.read().activeMemory[memory.memoryId], originalPointers[memory.memoryId]);
+    assert.equal(candidates.some(candidate => candidate.memoryId === memory.memoryId && candidate.version === memory.version), true);
+    assert.doesNotThrow(() => policy.authorizeDocuments(scope, [memory.docId!]));
+  }
   assert.equal(Object.values(f.runtime.repository.read().refresh).filter(row => row.coveredRevision === 1).every(row => row.dirtyRevision === 2), true);
+});
+
+test('legacy memory schemas default freshness without clearing hard stale or accepting unknown freshness', async () => {
+  const f = await fixture(); await f.retain();
+  const memory = Object.values(f.runtime.repository.read().memories)[0]!;
+  const { freshness: _ignored, ...legacy } = memory;
+  assert.equal(memorySchema.parse(legacy).freshness, 'fresh');
+  assert.equal(memorySchema.parse({ ...legacy, stale: true }).stale, true);
+  assert.equal(memorySchema.safeParse({ ...legacy, freshness: 'invalid-state' }).success, false);
+});
+
+test('ordinary dirty updates never clear an existing hard-stale summary', async () => {
+  const f = await fixture(); await f.retain(); await f.manager().run(await due(f));
+  const old = derivedMemories(f)[0]!;
+  await f.runtime.repository.transact({ kind: 'metadata', fence: f.runtime.repository.fence }, draft => {
+    draft.memories[memoryVersionKey(old.memoryId, old.version)]!.stale = true;
+  });
+  const current = await f.retain('新的普通事实');
+  const memory = f.runtime.repository.read().memories[memoryVersionKey(old.memoryId, old.version)]!;
+  assert.equal(memory.freshness, 'pending_refresh'); assert.equal(memory.stale, true);
+  const policy = policyFor(f); const scope = await policy.captureScope(current.messageKey!);
+  assert.equal(policy.candidates(scope).some(candidate => candidate.memoryId === old.memoryId), false);
+  assert.throws(() => policy.authorizeDocuments(scope, [old.docId!]));
+});
+
+test('failed refresh preserves readable pending summaries and successful retry publishes fresh replacement', async () => {
+  const f = await fixture(); await f.retain(); await f.manager().run(await due(f));
+  const old = derivedMemories(f)[0]!; const current = await f.retain('新增事实等待摘要更新');
+  const lease = await due(f);
+  f.model.setOutput(() => 'not JSON');
+  await assert.rejects(f.manager().run(lease), /invalid-structured-output/);
+  await f.queue.fail(lease, 'retain:invalid-structured-output');
+  const waiting = f.runtime.repository.read().memories[memoryVersionKey(old.memoryId, old.version)]!;
+  assert.equal(waiting.active, true); assert.equal(waiting.stale, false); assert.equal(waiting.freshness, 'pending_refresh');
+  assert.equal(waiting.text, old.text); assert.equal(waiting.docId, old.docId);
+  const policy = policyFor(f); const scope = await policy.captureScope(current.messageKey!);
+  assert.equal(policy.candidates(scope).some(memory => memory.memoryId === old.memoryId && memory.version === old.version), true);
+  assert.doesNotThrow(() => policy.authorizeDocuments(scope, [old.docId!]));
+  const failedTask = f.runtime.repository.read().tasks[lease.taskId]!;
+  assert.equal(failedTask.state, 'retry'); assert.equal(failedTask.retryCount, 1);
+  assert.equal(Object.values(f.runtime.repository.read().refresh).find(row => row.pendingTaskId === lease.taskId)!.coveredRevision, 1);
+  f.model.setOutput(input => input.evidence ? summary(input) : { facts: [fact(input.text!)] });
+  f.runtime.advance(failedTask.nextRunAt - f.runtime.now);
+  const retry = await f.queue.claimNext(); assert.ok(retry); assert.equal(retry.taskId, lease.taskId);
+  await f.manager().run(retry);
+  const latest = f.runtime.repository.read().memories[f.runtime.repository.read().activeMemory[old.memoryId]!]!;
+  assert.equal(latest.version, old.version + 1); assert.equal(latest.freshness, 'fresh'); assert.equal(latest.stale, false);
+  assert.equal(latest.coveredRevision, 2); assert.equal(f.runtime.repository.read().tasks[lease.taskId]!.state, 'done');
+});
+
+for (const newFactWhileWaiting of [false, true]) test(`online-reader publication deferral preserves derived checkpoint and ${newFactWhileWaiting ? 'recomputes after new facts' : 'reuses settled output without another model or append'}`, async () => {
+  const f = await fixture(); await f.retain(); await f.manager().run(await due(f));
+  const old = derivedMemories(f)[0]!; await f.retain('先标记摘要待更新');
+  const lease = await due(f); let readerReplyId = ''; let readerMessageKey = '';
+  f.model.setHook(async input => {
+    if (!input.evidence || readerReplyId) return;
+    // The derived worker was already running when ingress admits a new online reader.
+    // Its dependency list is still empty: publication must also protect read-before-track.
+    const admission = await f.runtime.admit({ message_id: 'publication-reader', message: [
+      { type: 'at', data: { qq: '100' } }, { type: 'text', data: { text: '请继续回答' } },
+    ] });
+    assert.ok(admission.status === 'accepted' && admission.replyId);
+    readerReplyId = admission.replyId; readerMessageKey = admission.messageKey;
+    // Isolate publication retry from this separate raw-retain task changing bank CAS.
+    await f.runtime.repository.transact({ kind: 'metadata', fence: f.runtime.repository.fence }, draft => {
+      draft.tasks[admission.retainTaskId]!.nextRunAt = f.runtime.now + 60_000;
+    });
+  });
+  let deferredError: unknown;
+  try { await f.manager().run(lease); } catch (error) { deferredError = error; }
+  assert.ok(deferredError instanceof DispatchDeferred);
+  assert.equal(deferredError.stage, 'retain'); assert.equal(deferredError.retryAt, f.runtime.now + 1000);
+  assert.ok(readerReplyId); assert.equal(f.runtime.repository.read().replies[readerReplyId]!.state, 'pending');
+  const beforeDefer = f.runtime.repository.read().tasks[lease.taskId]!;
+  const saved = beforeDefer.checkpoint.derived; assert.ok(saved);
+  assert.equal(beforeDefer.calls, 1); assert.ok(beforeDefer.reservedTokens > 0);
+  const candidate = Object.values(f.runtime.repository.read().memories).find(memory => memory.memoryId === old.memoryId && memory.version === old.version + 1)!;
+  assert.ok(candidate); assert.equal(candidate.active, false); assert.equal(candidate.state, 'text_saved');
+  assert.equal(f.runtime.repository.read().intents[candidate.writeIntentId]!.externalWrite, 'settled');
+  await f.queue.defer(lease, deferredError.retryAt);
+  const deferredTask = f.runtime.repository.read().tasks[lease.taskId]!;
+  assert.equal(deferredTask.state, 'retry'); assert.equal(deferredTask.retryCount, beforeDefer.retryCount);
+  assert.equal(deferredTask.calls, beforeDefer.calls); assert.equal(deferredTask.reservedTokens, beforeDefer.reservedTokens);
+  assert.deepEqual(deferredTask.checkpoint.derived, saved);
+  const waiting = f.runtime.repository.read().memories[memoryVersionKey(old.memoryId, old.version)]!;
+  assert.equal(waiting.active, true); assert.equal(waiting.stale, false); assert.equal(waiting.freshness, 'pending_refresh');
+  const policy = policyFor(f); const scope = await policy.captureScope(readerMessageKey);
+  assert.equal(policy.candidates(scope).some(memory => memory.memoryId === old.memoryId && memory.version === old.version), true);
+  assert.doesNotThrow(() => policy.authorizeDocuments(scope, [old.docId!]));
+  await f.runtime.repository.transact({ kind: 'metadata', fence: f.runtime.repository.fence }, draft => {
+    draft.replies[readerReplyId]!.state = 'completed';
+  });
+  if (newFactWhileWaiting) await f.retain('等待发布期间又新增事实');
+  const modelCallsBeforeRetry = derivedCalls(f).length;
+  const appendsBeforeRetry = f.service.calls.filter(call => call === 'add').length;
+  f.runtime.advance(deferredError.retryAt - f.runtime.now);
+  const retry = await f.queue.claimNext(); assert.ok(retry); assert.equal(retry.taskId, lease.taskId);
+  await f.manager().run(retry);
+  const finished = f.runtime.repository.read().tasks[lease.taskId]!;
+  const latest = f.runtime.repository.read().memories[f.runtime.repository.read().activeMemory[old.memoryId]!]!;
+  assert.equal(finished.state, 'done'); assert.equal(finished.retryCount, beforeDefer.retryCount);
+  assert.equal(latest.freshness, 'fresh'); assert.equal(latest.stale, false);
+  assert.equal(latest.version, old.version + (newFactWhileWaiting ? 2 : 1));
+  assert.equal(latest.coveredRevision, newFactWhileWaiting ? 3 : 2);
+  assert.equal(derivedCalls(f).length, modelCallsBeforeRetry + (newFactWhileWaiting ? 1 : 0));
+  assert.equal(f.service.calls.filter(call => call === 'add').length, appendsBeforeRetry + (newFactWhileWaiting ? 1 : 0));
+  if (newFactWhileWaiting) {
+    const discarded = f.runtime.repository.read().memories[memoryVersionKey(candidate.memoryId, candidate.version)]!;
+    assert.equal(discarded.active, false); assert.equal(discarded.state, 'invalidated'); assert.equal(discarded.text, undefined);
+  } else {
+    assert.equal(finished.calls, beforeDefer.calls); assert.equal(finished.reservedTokens, beforeDefer.reservedTokens);
+    assert.deepEqual(finished.checkpoint.derived, saved);
+  }
 });
 
 test('bot experience stays in its own scope, closes transitive facts, and never consumes its previous same-identity summary', async () => {
@@ -265,7 +392,8 @@ test('bot experience stays in its own scope, closes transitive facts, and never 
   // The second experience depends on the previous summary through reply generation.
   // Feeding it back into that identity would make deactivating the previous version impossible.
   await confirmedExperience(f, world, '依赖旧摘要的第二段经历', [previous]);
-  assert.equal(derivedMemories(f)[0]!.stale, true);
+  assert.equal(derivedMemories(f)[0]!.stale, false);
+  assert.equal(derivedMemories(f)[0]!.freshness, 'pending_refresh');
   const secondLease = await enqueueOneRow(f, row.key); await f.manager().run(secondLease);
   const last = derivedCalls(f).at(-1)!;
   assert.equal(last.input.evidence!.some(item => item.fact.quote === '依赖旧摘要的第二段经历'), false);
@@ -386,7 +514,7 @@ test('a newly arrived fact during generation forces recomputation and preserves 
   assert.equal(task.provenance.messageKeys.includes(raw.provenance.messageKeys[0]!), true);
   assert.equal(task.provenance.messageKeys.length, 2);
   const output = derivedMemories(f)[0]!;
-  assert.equal(output.coveredRevision, 2); assert.equal(output.stale, false);
+  assert.equal(output.coveredRevision, 2); assert.equal(output.stale, false); assert.equal(output.freshness, 'fresh');
 });
 
 test('old-input deletion during CAS recomputation cancels rather than dropping tainted provenance', async () => {

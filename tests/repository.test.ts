@@ -62,7 +62,7 @@ async function fixture() {
       draft.memories[memoryVersionKey('raw1', 1)] = {
         memoryId: 'raw1', version: 1, botId: '100', personalityId: 'assistant-main', bankKey: 'b1', kind: 'raw', provenance,
         contentHash: fingerprint('PRIVATE_SECRET'), writeIntentId: 'i1', state: externalWrite === 'settled' ? 'active' : 'writing',
-        vectorState: 'unknown', docId: 'doc1', text: 'PRIVATE_SECRET', active: externalWrite === 'settled', tombstoned: false, stale: false,
+        vectorState: 'unknown', docId: 'doc1', text: 'PRIVATE_SECRET', active: externalWrite === 'settled', tombstoned: false, stale: false, freshness: 'fresh',
         createdAt: 100, entities: [],
       };
       if (externalWrite === 'settled') draft.activeMemory.raw1 = memoryVersionKey('raw1', 1);
@@ -92,6 +92,28 @@ test('ingress-related records publish in one aggregate commit and cannot be muta
   assert.equal(Object.keys(f.repo.read().snapshots).length, 1);
   assert.ok(f.repo.read().tasks.t1);
   assert.throws(() => { f.repo.read().messages.m1!.text = 'mutated'; });
+});
+
+for (const hardStale of [false, true]) test(`cold legacy coverage restores pending freshness without clearing hard stale=${hardStale}`, async () => {
+  const f = await fixture(); await f.seed(); const key = memoryVersionKey('raw1', 1);
+  await f.repo.transact(f.guard, draft => {
+    const memory = draft.memories[key]!;
+    memory.kind = 'observation'; memory.scopeKey = 'world:test'; memory.templateId = 'observation'; memory.coveredRevision = 1;
+    const task = draft.tasks.t1!;
+    draft.refresh.refresh1 = { key: 'refresh1', bankKey: 'b1', sourceId: 's1', scopeKey: memory.scopeKey,
+      templateId: 'observation', routeFingerprint: task.routeFingerprint, snapshotId: task.snapshotId,
+      provenance, dirtyRevision: 2, coveredRevision: 1, firstDirtyAt: 100, nextRunAt: 200 };
+  });
+  assert.equal(f.repo.read().memories[key]!.freshness, 'pending_refresh');
+  // Simulate a pre-field database; old stale cannot safely be inferred as just dirty.
+  const legacy = f.control.value.memories[key]!;
+  delete (legacy as { freshness?: string }).freshness; legacy.stale = hardStale;
+  const repo = await ControlRepository.open(f.control, f.ledger, { ownerId: 'legacy-freshness-owner', isHeld: () => true }, { now: 101 });
+  assert.equal(repo.read().memories[key]!.freshness, 'pending_refresh');
+  assert.equal(repo.read().memories[key]!.stale, hardStale);
+  const guard = { ...f.guard, fence: repo.fence, provenance: { ...provenance, dependencyVersions: [{ memoryId: 'raw1', version: 1 }] } };
+  if (hardStale) assert.throws(() => repo.assertContentAllowed(guard), /dependency-version-invalid/);
+  else assert.doesNotThrow(() => repo.assertContentAllowed(guard));
 });
 
 test('failed commit does not publish half an ingress and quarantines further operations', async () => {

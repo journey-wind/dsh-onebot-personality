@@ -211,6 +211,14 @@ export class DerivedManager {
       || task.routeFingerprint !== fingerprint(snapshot.routes.retain)) throw new RuntimeError('derived-refresh-invalid');
     return refresh;
   }
+  /** Ordinary new facts make summaries incomplete, not unauthorized or unusable. */
+  private pendingRefresh(draft: ControlState, bankKey: string, scopeKey: string): void {
+    const ids = new Set(DERIVED_TEMPLATES.map(template => identity(bankKey, scopeKey, template)));
+    for (const memory of Object.values(draft.memories)) if (memory.active && ids.has(memory.memoryId)) {
+      memory.freshness = 'pending_refresh';
+    }
+  }
+  /** Hard invalidation remains separate: never soften deletion/revocation into refresh waiting. */
   private stale(draft: ControlState, bankKey: string, scopeKey: string): void {
     const ids = new Set(DERIVED_TEMPLATES.map(template => identity(bankKey, scopeKey, template)));
     for (const memory of Object.values(draft.memories)) if (memory.active && ids.has(memory.memoryId)) memory.stale = true;
@@ -255,7 +263,7 @@ export class DerivedManager {
           || fingerprint(union(memory.provenance)) !== fingerprint(union(task.provenance))) throw new RuntimeError('derived-trigger-fact-invalid');
       }
       if (facts.length > 0) {
-        this.stale(draft, task.bankKey, scopeKey);
+        this.pendingRefresh(draft, task.bankKey, scopeKey);
         const at = this.now();
         for (const templateId of DERIVED_TEMPLATES) {
           const key = refreshKey(task.bankKey, scopeKey, templateId); let refresh = draft.refresh[key];

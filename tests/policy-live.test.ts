@@ -85,7 +85,7 @@ async function addMemory(f: Fixture, messageKey: string, memoryId: string, optio
     memoryId, version, botId: message.botId, personalityId: message.personalityId, bankKey,
     kind: 'world', provenance, contentHash: encoded.hash, writeIntentId: encoded.header.writeIntentId,
     state: 'active', vectorState: 'not_requested', docId: `doc-${memoryId}-${version}`, text: encoded.text,
-    active: true, tombstoned: false, stale: false, createdAt: f.now, entities: [],
+    active: true, tombstoned: false, stale: false, freshness: 'fresh', createdAt: f.now, entities: [],
   };
   await f.repository.transact({ kind: 'content', fence: f.repository.fence, botId: message.botId,
     personalityId: message.personalityId, provenance }, draft => {

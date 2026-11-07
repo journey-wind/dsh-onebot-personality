@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { GenerateOptions, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm';
-import { StageCaller } from '../src/llm/calls.js';
+import { StageCaller, estimateTextTokens } from '../src/llm/calls.js';
 import type { CallBudget, CallContext, SchemaParser } from '../src/llm/calls.js';
 import type { Stage } from '../src/config.js';
 import { BankCoordinator, memoryIdFor } from '../src/memory/banks.js';
@@ -123,6 +123,102 @@ test('recall plans, reads authorized evidence, validates digest and replies on f
   assert.equal(result.provenance.messageKeys.length, 2);
   assert.match(s.transport.sent.join(''), /红茶/);
   assert.equal(s.service.calls.includes('add'), false, 'online retrieval creates no new memory body');
+});
+
+test('pending-refresh summaries remain recallable and expose advisory freshness to the final reply', async () => {
+  const s = await fixture(true);
+  await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
+    const memory = draft.memories[draft.activeMemory[s.memoryId!]!]!;
+    memory.kind = 'mental-model'; memory.freshness = 'pending_refresh';
+  });
+  s.llm.put('router', { text: '{"mode":"recall"}' }); s.llm.put('recall', plan, digest);
+  s.llm.put('reply', data => {
+    const evidence = data.evidence as { freshness: string }[];
+    assert.ok(evidence.length); assert.equal(evidence.every(item => item.freshness === 'pending_refresh'), true);
+    return reply(data);
+  });
+  const result = await s.pipeline.run(s.replyId);
+  assert.equal(result.state, 'completed'); assert.equal(s.transport.sent.length, 1);
+  assert.match(String(s.llm.calls.at(-1)!.system), /pending_refresh/);
+});
+
+test('a refresh becoming dirty during digest does not cancel reply and refreshes stage metadata', async () => {
+  const s = await fixture(true); let recalls = 0;
+  s.llm.put('router', { text: '{"mode":"recall"}' }); s.llm.put('recall', plan, digest);
+  s.llm.onCall = async model => {
+    if (model === 'recall' && ++recalls === 2) await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
+      draft.memories[draft.activeMemory[s.memoryId!]!]!.freshness = 'pending_refresh';
+    });
+  };
+  s.llm.put('reply', data => {
+    assert.equal((data.evidence as { freshness: string }[])[0]!.freshness, 'pending_refresh');
+    return reply(data);
+  });
+  const result = await s.pipeline.run(s.replyId);
+  assert.equal(result.state, 'completed'); assert.equal(result.cancellationCode, undefined);
+  assert.ok(result.provenance.dependencyVersions.some(dep => dep.memoryId === s.memoryId));
+  assert.equal(s.transport.sent.length, 1);
+});
+
+for (const invalidation of ['hard-stale', 'forget', 'revoke'] as const) {
+  test(`pending freshness never bypasses ${invalidation} while reply is in flight`, async () => {
+    const s = await fixture(true);
+    await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
+      draft.memories[draft.activeMemory[s.memoryId!]!]!.freshness = 'pending_refresh';
+    });
+    s.llm.put('router', { text: '{"mode":"recall"}' }); s.llm.put('recall', plan, digest); s.llm.put('reply', reply);
+    s.llm.onCall = async model => {
+      if (model !== 'reply') return;
+      const memory = s.f.repository.read().memories[s.f.repository.read().activeMemory[s.memoryId!]!]!;
+      if (invalidation === 'hard-stale') await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
+        draft.memories[draft.activeMemory[s.memoryId!]!]!.stale = true;
+      });
+      else await s.f.repository.recordDeletion(`pending-${invalidation}`, invalidation === 'forget'
+        ? { kind: 'messages', messageKeys: memory.provenance.messageKeys }
+        : { kind: 'source', sourceId: memory.provenance.sourceRefs[0]!.sourceId, throughEpoch: memory.provenance.sourceRefs[0]!.sourceEpoch },
+      invalidation === 'revoke' ? 'revoke' : 'forget');
+    };
+    const result = await s.pipeline.run(s.replyId);
+    assert.equal(result.state, 'cancelled'); assert.equal(s.transport.sent.length, 0);
+    assert.equal(Object.values(s.f.repository.read().tasks).filter(task => task.kind === 'experience').length, 0);
+  });
+}
+
+test('recent assistant history with pending-refresh dependencies still reaches a chat reply', async () => {
+  const s = await fixture(true);
+  s.llm.put('router', { text: '{"mode":"recall"}' }); s.llm.put('recall', plan, digest); s.llm.put('reply', reply);
+  assert.equal((await s.pipeline.run(s.replyId)).state, 'completed');
+  const next = await s.f.admit({ message_id: '3', message: [{ type: 'text', data: { text: '小忆 有大概时间么？' } }] });
+  assert.ok(next.status === 'accepted' && next.replyId);
+  s.llm.onCall = async model => {
+    if (model === 'router') await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
+      draft.memories[draft.activeMemory[s.memoryId!]!]!.freshness = 'pending_refresh';
+    });
+  };
+  s.llm.put('router', { text: '{"mode":"chat"}' });
+  s.llm.put('reply', data => {
+    const recent = data.recent as { role: string; freshness: string }[];
+    assert.ok(recent.some(item => item.role === 'assistant' && item.freshness === 'pending_refresh'));
+    return { text: '旧摘要仍可参考，具体时间尚不确定。' };
+  });
+  const actual = new StageCaller(s.llm);
+  const caller: Pick<StageCaller, 'text' | 'structured'> = {
+    async text(stage, system, data, ctx) {
+      const finalFraming = estimateTextTokens(system) + estimateTextTokens(JSON.stringify(data))
+        + ctx.snapshot.budgets.evidenceMaxTokens + 8192 + ctx.snapshot.routes.reply.maxOutputTokens;
+      assert.ok(ctx.budget.replyTokenReserve >= finalFraming, 'fresh-to-pending metadata growth is reserved before nonreply calls');
+      return actual.text(stage, system, data, ctx);
+    },
+    async structured<T>(stage: Stage, system: string, data: unknown, parser: SchemaParser<T>, ctx: CallContext): Promise<T> {
+      const result = await actual.structured(stage, system, data, parser, ctx);
+      ctx.budget.reservedTokens = ctx.budget.maxReservedTokens - ctx.budget.replyTokenReserve;
+      return result;
+    },
+  };
+  const pipeline = new OnlinePipeline(s.f.repository, s.policy, s.recall, caller, s.outbox, { signal: s.abort.signal, now: () => s.f.now });
+  const result = await pipeline.run(next.replyId);
+  assert.equal(result.state, 'completed'); assert.equal(s.transport.sent.length, 2);
+  assert.ok(result.provenance.dependencyVersions.some(dep => dep.memoryId === s.memoryId));
 });
 
 test('citation subset cannot shrink dependencies already supplied to recall or router recent history', async () => {

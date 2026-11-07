@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BankCoordinator, memoryIdFor } from '../src/memory/banks.js';
+import { DispatchDeferred } from '../src/llm/calls.js';
 import { KnowledgeAdapter, encodePluginDocument } from '../src/memory/knowledge.js';
 import { memoryVersionKey } from '../src/storage/model.js';
 import type { ControlState, MemoryVersion } from '../src/storage/model.js';
@@ -113,6 +114,59 @@ test('derived CAS conflict keeps previous active version and schedules only losi
   await f.coordinator.runCleanup(old.bankKey);
   assert.equal(f.runtime.repository.read().memories[memoryVersionKey(old.memoryId, old.version)]!.active, true);
   assert.equal(f.service.docs.size, 2);
+});
+
+for (const state of ['pending', 'generating', 'prepared', 'sending'] as const) {
+  test(`derived publication yields to ${state} online readers, including before dependency tracking`, async () => {
+    const f = await fixture();
+    const old = await f.plan('pinned-summary', 'old summary', 'mental-model', 0);
+    await f.coordinator.writeVersion(old, f.guard); await f.coordinator.activate(old, f.guard);
+    const update = await f.coordinator.planVersion({ bankKey: old.bankKey, memoryId: old.memoryId, operationKey: 'pinned-v2',
+      kind: 'mental-model', text: 'updated summary', provenance: f.guard.provenance, expectedBankRevision: 1 }, f.guard);
+    await f.coordinator.writeVersion(update, f.guard);
+    // Queue ingress ahead of publication while both await the barrier. An entry-time
+    // check outside activate's transaction would miss this newly committed reader.
+    const entered = deferred(); const release = deferred();
+    const blocker = f.runtime.repository.barrier.run(async () => { entered.resolve(); await release.promise; });
+    await entered.promise;
+    const ingress = f.runtime.repository.transact(f.guard, draft => {
+      draft.replies.reader = { replyId: 'reader', messageKey: f.task.messageKey!, snapshotId: f.task.snapshotId, bankKey: old.bankKey,
+        configRevision: draft.configRevision, authEpoch: draft.authEpoch, bindingRevision: draft.bindingRevision,
+        provenance: structuredClone(f.guard.provenance), deadlineAt: f.runtime.now + 60_000, state };
+      draft.memories[memoryVersionKey(old.memoryId, old.version)]!.freshness = 'pending_refresh';
+    });
+    const publishing = f.coordinator.activate(update, f.guard);
+    const rejected = assert.rejects(publishing, error => error instanceof DispatchDeferred && error.retryAt === f.runtime.now + 1000);
+    release.resolve(); await blocker; await ingress; await rejected;
+    const current = f.runtime.repository.read();
+    assert.equal(current.activeMemory[old.memoryId], memoryVersionKey(old.memoryId, old.version));
+    assert.equal(current.memories[memoryVersionKey(old.memoryId, old.version)]!.freshness, 'pending_refresh');
+    assert.equal(current.memories[memoryVersionKey(old.memoryId, old.version)]!.stale, false);
+    assert.equal(current.memories[memoryVersionKey(update.memoryId, update.version)]!.state, 'text_saved');
+    assert.equal(current.banks[old.bankKey]!.revision, 1);
+    assert.equal(Object.values(current.maintenance).some(work => work.intentId === old.intentId && work.kind === 'cleanup'), false);
+    const appends = f.service.calls.filter(call => call === 'add').length;
+    await f.runtime.repository.transact({ kind: 'metadata', fence: f.runtime.repository.fence }, draft => { draft.replies.reader!.state = 'completed'; });
+    await f.coordinator.writeVersion(update, f.guard); await f.coordinator.activate(update, f.guard);
+    assert.equal(f.service.calls.filter(call => call === 'add').length, appends);
+    assert.equal(f.runtime.repository.read().activeMemory[old.memoryId], memoryVersionKey(old.memoryId, update.version));
+    assert.equal(f.runtime.repository.read().memories[memoryVersionKey(old.memoryId, update.version)]!.freshness, 'fresh');
+  });
+}
+
+test('expired queued replies cannot block derived publication forever', async () => {
+  const f = await fixture(); const old = await f.plan('expiry-summary', 'old summary', 'mental-model', 0);
+  await f.coordinator.writeVersion(old, f.guard); await f.coordinator.activate(old, f.guard);
+  const update = await f.coordinator.planVersion({ bankKey: old.bankKey, memoryId: old.memoryId, operationKey: 'expiry-v2',
+    kind: 'mental-model', text: 'updated summary', provenance: f.guard.provenance, expectedBankRevision: 1 }, f.guard);
+  await f.coordinator.writeVersion(update, f.guard);
+  await f.runtime.repository.transact(f.guard, draft => {
+    draft.replies.expired = { replyId: 'expired', messageKey: f.task.messageKey!, snapshotId: f.task.snapshotId, bankKey: old.bankKey,
+      configRevision: draft.configRevision, authEpoch: draft.authEpoch, bindingRevision: draft.bindingRevision,
+      provenance: structuredClone(f.guard.provenance), deadlineAt: f.runtime.now, state: 'pending' };
+  });
+  await f.coordinator.activate(update, f.guard);
+  assert.equal(f.runtime.repository.read().activeMemory[old.memoryId], memoryVersionKey(old.memoryId, update.version));
 });
 
 test('old superseded plan cannot append or reactivate after a newer version wins', async () => {

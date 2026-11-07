@@ -62,7 +62,7 @@ async function setup(input: Record<string, unknown> = {}) {
       return { memoryId: input.id, version, botId: sourceMessage.botId, personalityId: sourceMessage.personalityId,
         bankKey, kind: input.kind ?? 'world', provenance: p, contentHash: encoded.hash, writeIntentId: encoded.header.writeIntentId,
         state: 'active', vectorState: 'not_requested', docId, text: encoded.text, active: true, tombstoned: false,
-        stale: false, createdAt: f.now, entities: input.entities ?? [],
+        stale: false, freshness: 'fresh', createdAt: f.now, entities: input.entities ?? [],
         ...(input.eventStart === undefined ? {} : { eventStart: input.eventStart }),
         ...(input.eventEnd === undefined ? {} : { eventEnd: input.eventEnd }) };
     });
