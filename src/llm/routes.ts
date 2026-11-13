@@ -12,9 +12,11 @@ export interface ConfigSnapshot {
   routes: FiveRoutes;
   budgets: PluginConfig['budgets'];
   memory: PluginConfig['memory'];
+  vision: PluginConfig['vision'];
   configRevision: string;
   promptVersion: string;
   createdAt: number;
+  replyExecution: PluginConfig['replyExecution'];
 }
 
 /** Stable JSON hash, versioned by its caller. Never hash/store a configuration containing secrets. */
@@ -37,7 +39,8 @@ export function freezeDeep<T>(value: T): T {
 }
 
 /** A provider/model pair is inherited atomically. Budgets inherit field-by-field. */
-export function inheritRoute(personal: ModelSlot, global: ModelSlot, defaultSelection: ModelSelection, stage: Stage): ResolvedRoute {
+export function inheritRoute(personal: ModelSlot, global: ModelSlot, defaultSelection: ModelSelection, stage: Stage,
+  options: { classifyImages?: boolean } = {}): ResolvedRoute {
   validateSlot(personal);
   validateSlot(global);
   const route = personal.selection === 'explicit' ? personal
@@ -51,8 +54,9 @@ export function inheritRoute(personal: ModelSlot, global: ModelSlot, defaultSele
   return {
     provider: route.provider, model: route.model,
     ...(effort ? { reasoningEffort: effort } : {}),
-    maxOutputTokens: personal.maxOutputTokens || global.maxOutputTokens || STAGE_DEFAULTS[stage].maxOutputTokens,
-    timeoutMs: personal.timeoutMs || global.timeoutMs || STAGE_DEFAULTS[stage].timeoutMs,
+    // Explicit limits are never raised; only image-classifying router defaults need more JSON room.
+    maxOutputTokens: personal.maxOutputTokens || global.maxOutputTokens || (stage === 'router' && options.classifyImages ? 1024 : STAGE_DEFAULTS[stage].maxOutputTokens),
+    timeoutMs: personal.timeoutMs || global.timeoutMs || (stage === 'router' && options.classifyImages ? 20_000 : STAGE_DEFAULTS[stage].timeoutMs),
   };
 }
 
@@ -71,7 +75,8 @@ export async function resolveFiveRoutes(
   const routes = {} as FiveRoutes;
   for (const stage of STAGES) {
     signal?.throwIfAborted();
-    const route = inheritRoute(personality.models[stage], config.models[stage], selection, stage);
+    const route = inheritRoute(personality.models[stage], config.models[stage], selection, stage,
+      { classifyImages: config.vision.enabled && config.vision.classifyWithRouter });
     const resolved = await llm.resolveCallConfig(toCallConfig(route), signal);
     if (resolved.provider !== route.provider || resolved.model !== route.model || resolved.maxTokens !== route.maxOutputTokens) {
       throw new Error('resolved-route-or-budget-changed');
@@ -87,7 +92,8 @@ export async function resolveFiveRoutes(
 
 export function createSnapshot(config: PluginConfig, personality: Personality, routes: FiveRoutes, configRevision: string): ConfigSnapshot {
   return freezeDeep(structuredClone({
-    id: randomUUID(), personality, routes, budgets: config.budgets, memory: config.memory,
-    configRevision, promptVersion: 'onebot-personality-prompts-v1', createdAt: Date.now(),
+    id: randomUUID(), personality, routes, budgets: config.budgets, memory: config.memory, vision: config.vision,
+    configRevision, promptVersion: 'onebot-personality-prompts-v2-image-routing', createdAt: Date.now(), 
+    replyExecution: config.replyExecution
   }));
 }

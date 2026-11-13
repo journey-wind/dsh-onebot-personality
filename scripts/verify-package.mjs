@@ -61,6 +61,14 @@ export function inspectTarball(compressed) {
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml');
   assert.equal(manifest.exports?.['.']?.default, './dist/src/index.js');
   assert.equal(manifest.exports?.['.']?.types, './dist/src/index.d.ts');
+  assert.equal(manifest.exports?.['./logger']?.default, './dist/src/logger.js');
+  assert.equal(manifest.exports?.['./logger']?.types, './dist/src/logger.d.ts');
+  text('dist/src/logger.js'); text('dist/src/logger.d.ts');
+  assert.equal(manifest.exports?.['./client']?.default, './dist/client.js');
+  assert.equal(manifest.exports?.['./client']?.types, './dist/src/client/index.d.ts');
+  assert.equal(manifest.dsh?.client?.platform, 'web');
+  assert.match(text('dist/client.js'), /window\.__ModuleLoader__\.load\(/);
+  text('dist/src/client/index.d.ts'); text('dist/client.js.map');
   assert.equal(manifest.exports?.['./icon'], './icon.svg');
   assert.equal(manifest.exports?.['./locale/*.json'], './locale/*.json');
   text('dist/src/index.js'); text('dist/src/index.d.ts'); text('cordis.patch.yml'); text('LICENSE'); assert.match(text('lockfiles/dependencies.yaml'), /^lockfileVersion: '9\.0'/);

@@ -10,12 +10,14 @@ import { RecallEngine } from '../memory/recall.js';
 import { RetainWorker } from '../memory/retain.js';
 import { OneBotClient } from '../onebot/client.js';
 import type { OneBotClientOptions, ReadyIdentity } from '../onebot/client.js';
-import { normalizeMessageEvent, normalizeQQId } from '../onebot/protocol.js';
+import { extractImageCandidates, normalizeMessageEvent, normalizeQQId } from '../onebot/protocol.js';
 import { LivePolicy } from '../policy/live.js';
 import type { ForgetTarget } from '../storage/model.js';
 import { ControlRepository } from '../storage/repository.js';
 import { ConfigurationCoordinator, RuntimeError } from './configuration.js';
 import type { ConfigurationReader, CurrentConfiguration } from './configuration.js';
+import { reportError } from './error-log.js';
+import type { ErrorReporter } from './error-log.js';
 import { Ingress, inboundBodyHash } from './ingress.js';
 import type { IngressDependencies } from './ingress.js';
 import { MaintenanceRunner } from './maintenance.js';
@@ -26,12 +28,25 @@ import { materializeSnapshot } from './snapshots.js';
 import { RetainTaskQueue } from './tasks.js';
 import type { TaskLease } from './tasks.js';
 import { WorkerLoop } from './worker-loop.js';
+import { VISION_CACHE_MAX_ENTRIES, VISION_CACHE_MAX_CANDIDATE_BYTES } from '../config.js';
+import { ImageCandidateCache } from '../vision/candidates.js';
+import { CurrentMessageImages } from '../vision/images.js';
+import type { VisionAttachments } from '../vision/images.js';
+import type { AttachmentLease } from '../vision/attachment-lifetime.js';
+import type { GenerateDshReply, OneBotDshReplyHost } from '../llm/dsh-reply.js';
 
 export type RuntimeTransport = Pick<OneBotClient, 'start' | 'dispose' | 'identity' | 'getStatus' | 'getGroupMemberInfo' | 'prepareTextSend'>;
 export interface RuntimeSessionOptions {
   readConfiguration: ConfigurationReader;
+  reportError?: ErrorReporter;
   /** Host-owned across configuration-driven sessions. Borrowed counters are never reset/stopped here. */
   providerQuota?: ProviderQuota;
+  /** Borrowed Host attachment capability bound to one live Cordis injection activation. */
+  attachmentLease?: AttachmentLease;
+  /** Inert factory seam for bounded offline downloads; production uses the validated native processor. */
+  createImageProcessor?: (attachments: VisionAttachments) => Pick<CurrentMessageImages, 'prepare'>;
+  /** Changes on Host adapter registration OR volatile provider configuration updates. */
+  readImageEpoch?: () => object | undefined;
   /** Optional cleanup notification only; authorization ALWAYS pulls the current immutable reference. */
   watchConfiguration?: (changed: () => void) => () => void;
   /** Public Host fiber liveness, read at every sensitive operation, including before disposer invocation. */
@@ -43,6 +58,7 @@ export interface RuntimeSessionOptions {
   signal?: AbortSignal;
   now?: () => number;
   schedule?: (callback: () => void, ms: number) => () => void;
+  generateDshReply?: GenerateDshReply;
 }
 type Phase = 'idle' | 'starting' | 'disabled' | 'running' | 'stopping' | 'stopped';
 
@@ -50,6 +66,7 @@ type Phase = 'idle' | 'starting' | 'disabled' | 'running' | 'stopping' | 'stoppe
  * This session never closes the supplied repository or borrowed Host LLM/knowledge services. */
 export class RuntimeSession {
   private readonly root = new AbortController();
+  private readonly imageCandidates = new ImageCandidateCache(VISION_CACHE_MAX_ENTRIES, VISION_CACHE_MAX_CANDIDATE_BYTES);
   private phase: Phase = 'idle';
   private readonly initial: CurrentConfiguration;
   private readonly configuration: ConfigurationCoordinator;
@@ -70,14 +87,20 @@ export class RuntimeSession {
   private rejectedEvents = 0;
   private readonly onExternalAbort = () => { void this.stop().catch(() => this.note('shutdown-failed')); };
 
-  constructor(private readonly repository: ControlRepository, llm: Pick<LlmRuntime, 'prepareCall'>,
+  constructor(private readonly repository: ControlRepository, llm: Pick<LlmRuntime, 'prepareCall'> & Partial<Pick<LlmRuntime, 'imageRequestPricing'>>,
     knowledge: PublicKnowledgeService, private readonly options: RuntimeSessionOptions) {
     if ((options.watchConfiguration !== undefined && typeof options.watchConfiguration !== 'function')
       || typeof options.availableDiskBytes !== 'function' || typeof options.resolveRoutes !== 'function') throw new RuntimeError('runtime-dependencies-unavailable');
     this.initial = options.readConfiguration();
     this.configuration = new ConfigurationCoordinator(repository, options.readConfiguration);
     const config = this.initial.config;
+    const attachmentLease = config.vision.enabled ? options.attachmentLease : undefined;
+    attachmentLease?.assertLive();
+    const attachments = attachmentLease?.attachments;
+    if (config.vision.enabled && (!attachments || typeof attachments.saveImage !== 'function'
+      || typeof attachments.readImageRequest !== 'function' || !attachments.imageLimits)) throw new RuntimeError('vision-attachments-unavailable');
     const transportOptions: OneBotClientOptions = { ...config.onebot,
+      ...(options.reportError ? { reportError: options.reportError } : {}),
       allowInsecureRemoteWs: config.security.allowInsecureRemoteWs, maxPayloadBytes: config.budgets.maxEventBytes,
       maxActionBytes: config.budgets.sendSegmentBytes,
       onEvent: (event, identity) => this.accept(event, identity),
@@ -92,7 +115,7 @@ export class RuntimeSession {
     };
     const isLive = () => this.live();
     const adapter = new KnowledgeAdapter(knowledge, { isLive });
-    const caller = new StageCaller(llm);
+    const caller = new StageCaller(llm, 131_072, options.readImageEpoch);
     this.ownsQuota = options.providerQuota === undefined;
     this.quota = options.providerQuota ?? new ProviderQuota({ readLimits: () => options.readConfiguration().config.budgets,
       ...(options.now ? { now: options.now } : {}) });
@@ -121,24 +144,41 @@ export class RuntimeSession {
     const retain = new RetainWorker(repository, this.queue, this.banks, caller,
       { signal, isLive, admitCall, derived: this.derived, ...(options.now ? { now: options.now } : {}) });
     const recall = new RecallEngine(repository, adapter, this.policy, { readConfiguration, ...(options.now ? { now: options.now } : {}) });
+    const processor = attachments ? (options.createImageProcessor?.(attachments) ?? new CurrentMessageImages(attachments)) : undefined;
     const online = new OnlinePipeline(repository, this.policy, recall, caller, this.outbox, { signal,
+      ...(options.reportError ? { reportError: options.reportError } : {}),
+      diagnosticOptions: { knownSecrets: config.onebot.token ? [config.onebot.token] : [], includeStack: true },
+      ...(processor ? { vision: {
+        takeCandidates: (key: string, hash: string) => this.imageCandidates.take(key, hash),
+        assertLive: () => attachmentLease!.assertLive(),
+        processor: { prepare: (candidates, policy, ctx) => processor.prepare(candidates, policy, { ...ctx, check: () => {
+          ctx.check(); attachmentLease!.assertLive();
+        } }) },
+      } } : {}),
       ...(options.now ? { now: options.now } : {}), beforeCall: async (snapshot, stage, tokens) => {
         this.ensureActive(); this.quota.reserve('online', snapshot.routes[stage].provider, tokens, stage, signal);
-      } });
+      },
+     ...(options.generateDshReply? { generateDshReply: options.generateDshReply }: {}),
+    });
     this.ingress = new Ingress(repository, { readConfiguration, readIdentity: () => this.transport.identity,
       resolveRoutes: options.resolveRoutes, availableDiskBytes: options.availableDiskBytes, signal, isLive });
     const maintenance = new MaintenanceRunner(repository, this.banks, { signal, isLive, embeddingRepair: this.embeddingRepair,
       ...(options.now ? { now: options.now } : {}) });
     this.loop = new WorkerLoop(repository, this.queue, online, retain, this.derived, maintenance, { signal, readConfiguration,
+      ...(options.reportError ? { reportError: options.reportError } : {}),
       stopOwnedWork: () => { this.fence(); void this.stop().catch(() => this.note('shutdown-failed')); }, ...(options.now ? { now: options.now } : {}),
       ...(options.schedule ? { schedule: options.schedule } : {}) });
   }
   private now(): number { return (this.options.now ?? Date.now)(); }
-  private note(code: string): void { this.errors.push(code); if (this.errors.length > 16) this.errors.shift(); }
+  private note(code: string): void {
+    this.errors.push(code); if (this.errors.length > 16) this.errors.shift();
+    reportError(this.options.reportError, 'session', code);
+  }
   private fence(): void {
     // Synchronous and idempotent: no await between config/unload invalidation and send/worker fencing.
     const first = !this.root.signal.aborted;
     if (first) this.root.abort();
+    this.imageCandidates.clear();
     this.queue?.stop(); if (this.ownsQuota) this.quota?.stop(); this.banks?.fence(); this.embeddingRepair?.fence();
     if (first) try { this.transport?.dispose(); } catch { this.note('transport-stop-failed'); }
   }
@@ -193,12 +233,14 @@ export class RuntimeSession {
       await this.configuration.apply(this.initial, true);
       if (!this.live()) throw new RuntimeError('runtime-currentness-invalid');
       if (!this.initial.config.onebot.enabled) { this.phase = 'disabled'; return; }
+      if (this.initial.config.vision.enabled) this.options.attachmentLease?.assertLive();
       this.phase = 'running'; this.ensureActive(); this.transport.start(); this.loop.start(); this.root.signal.throwIfAborted();
     } catch {
       this.note('startup-failed'); await this.stop(); throw new RuntimeError('runtime-startup-failed');
     }
   }
   private async accept(event: Readonly<Record<string, unknown>>, identity: ReadyIdentity): Promise<void> {
+    let reservation: object | undefined; let candidateKey: string | undefined; let transferred = false;
     try {
       this.ensureActive();
       const actual = this.transport.identity; const config = this.initial.config;
@@ -217,11 +259,29 @@ export class RuntimeSession {
         knownSecrets: config.onebot.token ? [config.onebot.token] : [], limits: {
           maxEventBytes: config.budgets.maxEventBytes, maxTextBytes: config.budgets.maxTextBytes, maxSegments: config.budgets.maxSegments } });
       if (!message) return;
-      const result = await this.ingress.accept(message, inboundBodyHash(event.message), this.now());
+      const bodyHash = inboundBodyHash(event.message);
+      if (config.vision.enabled && !this.repository.read().messages[message.idempotencyKey]) {
+        this.imageCandidates.prune(key => {
+          const existing = this.repository.read().messages[key];
+          // A not-yet-committed reservation belongs to a concurrent admission and must not be evicted.
+          return !existing || existing.state === 'active';
+        });
+        const candidates = extractImageCandidates(event.message, { knownSecrets: config.onebot.token ? [config.onebot.token] : [],
+          limits: { maxEventBytes: config.budgets.maxEventBytes, maxTextBytes: config.budgets.maxTextBytes, maxSegments: config.budgets.maxSegments } });
+        candidateKey = message.idempotencyKey;
+        reservation = this.imageCandidates.reserve(candidateKey, bodyHash, candidates, config.budgets.onlineDeadlineMs);
+      }
+      const result = await this.ingress.accept(message, bodyHash, this.now());
+      transferred = (result.status === 'accepted' && result.replyId !== undefined)
+        || (result.status === 'duplicate' && this.repository.read().messages[message.idempotencyKey]?.bodyHash === bodyHash
+          && Object.values(this.repository.read().replies).some(reply => reply.messageKey === message.idempotencyKey
+            && reply.imageInput && (reply.state === 'pending' || reply.state === 'generating')));
       if (result.status === 'accepted') this.loop.requestTick();
     } catch {
       if (this.phase === 'running' && !this.root.signal.aborted) this.rejectedEvents = Math.min(Number.MAX_SAFE_INTEGER, this.rejectedEvents + 1);
       this.note('inbound-rejected-or-runtime-stopped');
+    } finally {
+      if (!transferred && reservation && candidateKey) this.imageCandidates.release(candidateKey, reservation);
     }
   }
 
@@ -241,6 +301,7 @@ export class RuntimeSession {
   }
   private async forget(operationId: string, target: ForgetTarget) {
     await this.repository.recordDeletion(operationId, target, 'forget', this.now());
+    this.imageCandidates.prune(key => this.repository.read().messages[key]?.state === 'active');
     try { await this.derived.afterDeletion(target); }
     catch { this.note('derived-deletion-refresh-required'); }
     this.loop.requestTick();
@@ -281,7 +342,7 @@ export class RuntimeSession {
         personalityId: bank.personalityId, state: bank.state, revision: bank.revision, ...byBank.get(bank.bankKey)! });
     }
     return { phase: this.phase, storage: health, transport: this.transport.getStatus(), ingress: this.ingress.getStatus(),
-      workers: this.loop.getStatus(), quotas: this.quota.getStatus(), tasks: counts, banks, rejectedEvents: this.rejectedEvents,
+      workers: this.loop.getStatus(), quotas: this.quota.getStatus(), vision: this.imageCandidates.getStatus(), tasks: counts, banks, rejectedEvents: this.rejectedEvents,
       deliveryContinuity: 'forward-ws-no-replay-guarantee' as const, errorCodes: [...this.errors] };
   }
   stop(): Promise<void> {

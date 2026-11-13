@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseConfig } from '../src/config.js';
 import { HostController } from '../src/runtime/host.js';
+import { RuntimeError } from '../src/runtime/configuration.js';
 import type { CurrentConfiguration } from '../src/runtime/configuration.js';
 import type { OwnedRuntime } from '../src/runtime/bootstrap.js';
+import { createErrorReporter } from '../src/runtime/error-log.js';
 
 function deferred<T>() { let resolve!: (value: T) => void; let reject!: (reason: unknown) => void;
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
@@ -13,6 +15,7 @@ function fixture(enabled = true, verified = true) {
   let current: CurrentConfiguration = { config: parseConfig({ onebot: { enabled, expectedSelfId: '100' } }), revision: '1' };
   const timers = new Map<number, { at: number; callback: () => void }>(); let id = 0;
   const log: string[] = []; const signals: AbortSignal[] = [];
+  const errors: { component: string; code: string }[] = [];
   let opener: ((observed: CurrentConfiguration, signal: AbortSignal) => Promise<OwnedRuntime>) | undefined;
   const handle = (label: string, closeFailure = false): OwnedRuntime => {
     let stopped = false; let closed = false;
@@ -31,11 +34,11 @@ function fixture(enabled = true, verified = true) {
     } } as unknown as OwnedRuntime;
   };
   const controller = new HostController({ readConfiguration: () => current, isScopeLive: () => scope,
-    activationVerified: verified, open: async (observed, signal) => {
+    activationVerified: verified, reportError: (component, code) => { errors.push({ component, code }); }, open: async (observed, signal) => {
       log.push(`open:${observed.revision}`); signals.push(signal);
       return opener ? opener(observed, signal) : handle(observed.revision);
     }, schedule: (callback, ms) => { const key = ++id; timers.set(key, { at: now + ms, callback }); return () => { timers.delete(key); }; } });
-  return { controller, log, signals, timers, handle,
+  return { controller, log, errors, signals, timers, handle,
     setOpen(next: typeof opener) { opener = next; },
     update(nextEnabled = true) { current = { config: parseConfig({ ...structuredClone(current.config), onebot: { ...current.config.onebot, enabled: nextEnabled } }), revision: `${++revision}` }; },
     unload() { scope = false; },
@@ -85,10 +88,58 @@ test('uncertain old-runtime teardown blocks replacement instead of opening anoth
   assert.equal(JSON.stringify(f.controller.getStatus()).includes('PRIVATE_CLOSE_DETAILS'), false);
   await assert.rejects(f.controller.stop());
 });
+test('late reply-host readiness retries missing capability once per generation', async () => {
+  const config = { config: parseConfig({ onebot: { enabled: true, expectedSelfId: '100' },
+    replyExecution: { backend: 'dsh-session', workspaceRoot: 'C:/test' } }), revision: '1' };
+  let scheduled: (() => void) | undefined;
+  let generation: symbol | undefined;
+  let opens = 0;
+  const controller = new HostController({ readConfiguration: () => config, isScopeLive: () => true,
+    activationVerified: true, readReplyHostGeneration: () => generation,
+    schedule: callback => { scheduled = callback; return () => { scheduled = undefined; }; },
+    open: async () => { opens++; throw new RuntimeError('dsh-reply-host-unavailable'); },
+  });
+  const tick = async () => { const callback = scheduled; scheduled = undefined; callback?.(); await flush(); };
+  controller.start(); await tick();
+  assert.equal(controller.getStatus().code, 'dsh-reply-host-unavailable');
+  await tick(); assert.equal(opens, 1);
+  generation = Symbol('ready'); await tick(); assert.equal(opens, 2);
+  await tick(); assert.equal(opens, 2);
+  generation = Symbol('replacement'); await tick(); assert.equal(opens, 3);
+  await controller.stop();
+});
+
 test('startup failure is fixed metadata, has no busy retry, and admin actions cannot bypass inactive state', async () => {
   const f = fixture(); f.setOpen(async () => { throw new Error('TOKEN_AND_PRIVATE_BODY'); });
   f.controller.start(); await f.tick(0); await f.tick();
   assert.equal(f.controller.getStatus().state, 'blocked'); assert.equal(f.log.length, 1);
   assert.equal(JSON.stringify(f.controller.getStatus()).includes('TOKEN_AND_PRIVATE_BODY'), false);
+  assert.deepEqual(f.errors, [{ component: 'host', code: 'owned-runtime-startup-failed' }]);
   await assert.rejects(f.controller.retryRetain('x'), /host-runtime-not-active/); await f.controller.stop();
+});
+
+test('host startup failure reaches the logger with its fixed code', async t => {
+  const entries: Array<{ component: string; code: string }> = [];
+  const report = createErrorReporter({ error: entry => { entries.push(entry); } });
+  const current = { config: parseConfig({ onebot: { enabled: true, expectedSelfId: '100' } }), revision: '1' };
+  let scheduled: (() => void) | undefined;
+  const controller = new HostController({
+    readConfiguration: () => current,
+    isScopeLive: () => true, activationVerified: true,
+    reportError: report,
+    schedule: callback => { scheduled = callback; return () => { scheduled = undefined; }; },
+    open: async () => { throw new RuntimeError('private-state-directory-required'); },
+  });
+  t.after(() => controller.stop());
+  controller.start(); scheduled?.(); await flush();
+  assert.deepEqual(entries.map(({ component, code }) => ({ component, code })),
+    [{ component: 'host', code: 'private-state-directory-required' }]);
+});
+
+test('known startup code reaches diagnostics without altering host public status', async () => {
+  const f = fixture(); f.setOpen(async () => { throw new RuntimeError('private-state-directory-required'); });
+  f.controller.start(); await f.tick(0);
+  assert.equal(f.controller.getStatus().code, 'owned-runtime-startup-failed');
+  assert.deepEqual(f.errors, [{ component: 'host', code: 'private-state-directory-required' }]);
+  await f.controller.stop();
 });

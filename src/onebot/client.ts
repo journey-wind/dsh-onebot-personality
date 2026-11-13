@@ -2,6 +2,8 @@ import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { normalizeMessageId, normalizeQQId } from './protocol.js';
+import { reportError } from '../runtime/error-log.js';
+import type { ErrorReporter } from '../runtime/error-log.js';
 
 export type ConnectionState = 'disabled' | 'connecting' | 'authenticating' | 'ready'
   | 'reconnecting' | 'blocked' | 'stopping' | 'stopped';
@@ -88,6 +90,7 @@ export const defaultSocketFactory: SocketFactory = (url, options) => {
 };
 
 export interface OneBotClientOptions {
+  reportError?: ErrorReporter;
   enabled: boolean;
   wsUrl: string;
   expectedSelfId: string;
@@ -166,7 +169,7 @@ function replyError(reply: Record<string, unknown>, action: Action): TransportEr
   if (reply.status !== 'ok' || reply.retcode !== 0 || !record(reply.data)) return 'MALFORMED_RESPONSE';
   return undefined;
 }
-function sendOutcome(result: Result, action: Action): SendOutcome {
+function sendOutcome(result: Result, action: Action): SendOutcome & { readonly code?: TransportErrorCode } {
   if ('error' in result) return Object.freeze({ state: 'unknown', code: result.error });
   const error = replyError(result.reply, action);
   if (error) return Object.freeze({ state: error === 'ACTION_REJECTED' ? 'failed' : 'unknown', code: error });
@@ -177,7 +180,7 @@ function sendOutcome(result: Result, action: Action): SendOutcome {
 }
 
 /**
- * One forward WS connection. No Context, storage, logging, arbitrary actions or send replay.
+ * One forward WS connection. No Context, storage, log I/O, arbitrary actions or send replay.
  * Preparation retains text only in the caller-owned handle; late tracking contains IDs/times only.
  * Parent owns authorization and persistence; submit must run inside its shared commit barrier.
  */
@@ -236,6 +239,11 @@ export class OneBotClient {
     this.pendingCap = bounded(options.maxPending, 128, 1, 4096);
     this.lateCap = bounded(options.maxLateOutcomes, 128, 0, 4096);
     this.lateTtl = bounded(options.lateOutcomeTtlMs, 120_000);
+  }
+
+  private note(code: TransportErrorCode): void {
+    this.lastError = code;
+    reportError(this.options.reportError, 'transport', code);
   }
 
   get identity(): ReadyIdentity | undefined { return this.readyIdentity; }
@@ -395,11 +403,13 @@ export class OneBotClient {
       if (this.state !== 'ready' || this.connection !== connection || this.identity?.connectionEpoch !== connectionEpoch
         || connection.socket.readyState !== 1) {
         payload = undefined;
+        this.note('STALE_CONNECTION');
         submitted = Promise.resolve(Object.freeze({ state: 'failed', code: 'STALE_CONNECTION' }));
         return submitted;
       }
       if (this.pending.size >= this.pendingCap) {
         payload = undefined;
+        this.note('TOO_MANY_PENDING');
         submitted = Promise.resolve(Object.freeze({ state: 'failed', code: 'TOO_MANY_PENDING' }));
         return submitted;
       }
@@ -409,6 +419,7 @@ export class OneBotClient {
       const encoded = payload!; payload = undefined;
       this.request(connection, action, {}, echo, result => {
         const outcome = sendOutcome(result, action);
+        if (outcome.code) this.note(outcome.code);
         if (outcome.state === 'unknown') this.trackLate(echo, connectionEpoch, action);
         resolve(outcome);
       }, encoded);
@@ -449,7 +460,7 @@ export class OneBotClient {
       if (!record(parsed)) fail('INVALID_FRAME');
     } catch (error) {
       const code = error instanceof OneBotTransportError ? error.code : 'INVALID_FRAME';
-      this.dropped++; this.lastError = code;
+      this.dropped++; this.note(code);
       if (code === 'PAYLOAD_TOO_LARGE') this.disconnect(connection, code);
       return;
     }
@@ -472,8 +483,8 @@ export class OneBotClient {
   private callback<T extends unknown[]>(callback: ((...args: T) => void | Promise<void>) | undefined, ...args: T): void {
     try {
       const result = callback?.(...args);
-      if (result) void Promise.resolve(result).catch(() => { this.lastError = 'CALLBACK_FAILED'; });
-    } catch { this.lastError = 'CALLBACK_FAILED'; }
+      if (result) void Promise.resolve(result).catch(() => { this.note('CALLBACK_FAILED'); });
+    } catch { this.note('CALLBACK_FAILED'); }
   }
   private heartbeat(connection: Connection): void {
     connection.heartbeatCancel = this.clock.setTimeout(() => {
@@ -513,6 +524,7 @@ export class OneBotClient {
     const late = this.late.get(echo);
     if (!late || late.epoch !== connection.epoch || this.state !== 'ready') return;
     const outcome = sendOutcome({ reply }, late.action);
+    if (outcome.code) this.note(outcome.code);
     if (outcome.state === 'unknown') return;
     this.late.delete(echo); this.scheduleLateExpiry();
     this.callback(this.options.onLateSendOutcome, Object.freeze({ echo, connectionEpoch: late.epoch, outcome }));
@@ -534,13 +546,13 @@ export class OneBotClient {
     this.retire(connection, reason); this.scheduleReconnect(reason);
   }
   private block(connection: Connection, reason: TransportErrorCode): void {
-    this.state = 'blocked'; this.lastError = reason;
+    this.state = 'blocked'; this.note(reason);
     this.reconnectCancel?.(); this.reconnectCancel = undefined;
     this.retire(connection, reason);
   }
   private scheduleReconnect(reason: TransportErrorCode): void {
     if (this.state === 'blocked' || this.state === 'stopping' || this.state === 'stopped') return;
-    this.state = 'reconnecting'; this.lastError = reason;
+    this.state = 'reconnecting'; this.note(reason);
     const base = Math.min(this.reconnectMax, this.reconnectInitial * 2 ** Math.min(this.attempt++, 30));
     const sample = this.clock.random();
     const random = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0.5;

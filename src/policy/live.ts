@@ -519,7 +519,7 @@ export class LivePolicy {
       if (segment.state !== 'succeeded') continue;
       const reply = state.replies[segment.replyId];
       const message = reply && state.messages[reply.messageKey];
-      if (!reply || !message || !eligible(message) || reply.bankKey !== capture.bankKey || reply.snapshotId !== message.snapshotId) continue;
+      if (!reply || reply.imageInput || !message || !eligible(message) || reply.bankKey !== capture.bankKey || reply.snapshotId !== message.snapshotId) continue;
       try {
         const provenance = this.closure(state, capture.bankKey, [original(message), reply.provenance, segment.provenance]);
         history.push({ sequence: message.sequence, offset: segment.index, message, segmentId: segment.segmentId, provenance });

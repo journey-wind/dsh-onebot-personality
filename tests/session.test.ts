@@ -4,6 +4,7 @@ import type { LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { OneBotClientOptions, ReadyIdentity, SendOutcome } from '../src/onebot/client.js';
 import { RuntimeSession } from '../src/runtime/session.js';
 import { ProviderQuota } from '../src/runtime/quota.js';
+import type { ErrorReporter } from '../src/runtime/error-log.js';
 import { parseConfig } from '../src/config.js';
 import type { CurrentConfiguration } from '../src/runtime/configuration.js';
 import type { RuntimeTransport } from '../src/runtime/session.js';
@@ -61,7 +62,7 @@ class Transport implements RuntimeTransport {
   }
 }
 class Knowledge extends InMemoryKnowledge { closed = 0; close() { this.closed++; } }
-async function fixture(input: Record<string, unknown> = {}, inlineWatch = false, providerQuota?: ProviderQuota) {
+async function fixture(input: Record<string, unknown> = {}, inlineWatch = false, providerQuota?: ProviderQuota, reportError?: ErrorReporter) {
   const f = await runtimeFixture(input);
   let current = f.current; let scopeLive = true;
   const scheduler = new Scheduler(f); const external = new AbortController(); const knowledge = new Knowledge();
@@ -81,6 +82,7 @@ async function fixture(input: Record<string, unknown> = {}, inlineWatch = false,
     }),
   };
   const session = new RuntimeSession(f.repository, llm, knowledge, { readConfiguration: () => current, isScopeLive: () => scopeLive, ...(providerQuota ? { providerQuota } : {}),
+    ...(reportError ? { reportError } : {}),
     watchConfiguration: callback => { notify = callback; if (inlineWatch) callback(); return () => { unwatch++; }; }, signal: external.signal,
     resolveRoutes: async (config, persona, signal) => {
       const { inheritRoute } = await import('../src/llm/routes.js'); signal.throwIfAborted();
@@ -119,6 +121,18 @@ test('owned session connects only on start, normalizes/commits ingress then runs
   await s.session.stop();
   assert.equal(s.scheduler.pending.size, 0); assert.equal(s.transport.disposed, 1); assert.equal(s.unwatch, 1);
   assert.equal(s.knowledge.closed, 0); assert.equal(s.llmClosed, 0); assert.equal(s.f.repository.getHealth().state, 'ready');
+});
+
+test('session forwards optional diagnostics to online failures without changing reply outcome', async () => {
+  const reports: [string, string][] = [];
+  const s = await fixture({}, false, undefined, (component, code) => {
+    reports.push([component, code]); throw new Error('broken diagnostic sink');
+  });
+  s.setOutput('PRIVATE_OUTPUT [[cite:missing]]');
+  await s.session.start(); await s.transport.event('小忆 PRIVATE_INPUT'); await s.scheduler.tick();
+  assert.deepEqual(reports, [['online', 'reply:invalid-citation']]);
+  assert.equal(Object.values(s.f.repository.read().replies)[0]!.state, 'failed');
+  assert.equal(s.transport.sent.length, 0); await s.session.stop();
 });
 
 test('observed withdrawal B is durably audited before stop even if C reallows before the first audit microtask', async () => {
@@ -214,13 +228,18 @@ test('internal source forget acknowledges durable blocking, not premature physic
 
 test('scheduler startup failure and inline watch invalidation fully stop and clean the owned subscription', async () => {
   for (const failure of ['timer', 'inline-watch'] as const) {
-    const s = await fixture({}, failure === 'inline-watch');
+    const reports: [string, string][] = [];
+    const s = await fixture({}, failure === 'inline-watch', undefined, (component, code) => {
+      reports.push([component, code]); throw new Error('broken diagnostic sink');
+    });
     if (failure === 'timer') s.scheduler.fail = true;
     await assert.rejects(s.session.start(), /runtime-startup-failed/);
     await s.session.stop();
     assert.equal(s.session.getStatus().phase, 'stopped'); assert.equal(s.unwatch, 1);
     assert.equal(s.transport.disposed, 1); assert.equal(s.scheduler.pending.size, 0);
     assert.equal(s.knowledge.closed, 0); assert.equal(s.llmClosed, 0);
+    assert.ok(reports.some(([component, code]) => component === 'session' && code === 'startup-failed'));
+    if (failure === 'timer') assert.ok(reports.some(([component, code]) => component === 'worker' && code === 'scheduler-timer-failed'));
   }
 });
 
@@ -258,10 +277,16 @@ test('startup revalidates withdrawals even if a restarted reader reused the pers
 });
 
 test('status and stop never expose configured token or inbound body, and borrowed Host services stay open', async () => {
-  const s = await fixture({ onebot: { enabled: true, expectedSelfId: '100', token: 'TOKEN_MUST_NOT_ESCAPE' } });
+  const reports: [string, string][] = [];
+  const reportError: ErrorReporter = (component, code) => {
+    reports.push([component, code]); throw new Error('broken diagnostic sink');
+  };
+  const s = await fixture({ onebot: { enabled: true, expectedSelfId: '100', token: 'TOKEN_MUST_NOT_ESCAPE' } }, false, undefined, reportError);
   await s.session.start(); await s.transport.event('PRIVATE_BODY_DO_NOT_LOG');
   await s.transport.event('x'.repeat(17_000), 'oversized');
   assert.equal(s.session.getStatus().rejectedEvents, 1);
+  assert.equal(s.transport.options.reportError, reportError, 'session forwards the reporter to its transport');
+  assert.deepEqual(reports, [['session', 'inbound-rejected-or-runtime-stopped']]);
   const status = JSON.stringify(s.session.getStatus());
   assert.equal(status.includes('TOKEN_MUST_NOT_ESCAPE'), false); assert.equal(status.includes('PRIVATE_BODY_DO_NOT_LOG'), false);
   assert.equal(s.transport.options.token, 'TOKEN_MUST_NOT_ESCAPE', 'credential reaches ONLY transport config');

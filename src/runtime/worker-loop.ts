@@ -6,6 +6,8 @@ import type { ControlRepository } from '../storage/repository.js';
 import type { ReplyRecord } from '../storage/model.js';
 import { RuntimeError } from './configuration.js';
 import type { ConfigurationReader } from './configuration.js';
+import { reportError } from './error-log.js';
+import type { ErrorReporter } from './error-log.js';
 import type { OnlinePipeline } from './online.js';
 import type { RetainTaskQueue, TaskLease } from './tasks.js';
 
@@ -17,6 +19,7 @@ export interface WorkerLoopOptions {
   /** MUST be the SAME owned root signal passed to online, retain, derived and Outbox's live guard. */
   signal: AbortSignal;
   readConfiguration: ConfigurationReader;
+  reportError?: ErrorReporter;
   now?: () => number;
   /** One-shot, asynchronous scheduler; returns cancellation of ONLY this loop's timer. */
   schedule?: (callback: () => void, ms: number) => () => void;
@@ -105,7 +108,10 @@ export class WorkerLoop {
     return now;
   }
   private live(): boolean { return this.state === 'running' && !this.options.signal.aborted; }
-  private note(code: string): void { this.errors.push(code); if (this.errors.length > 16) this.errors.shift(); }
+  private note(code: string): void {
+    this.errors.push(code); if (this.errors.length > 16) this.errors.shift();
+    reportError(this.options.reportError, 'worker', code);
+  }
   private track(operation: Promise<void>): Promise<void> {
     // Attach both handlers immediately, including promises still running after stop().
     this.promises.add(operation);
@@ -212,7 +218,11 @@ export class WorkerLoop {
           const now = this.now();
           const retryAt = error.retryAt > now ? error.retryAt : now + this.tickMs;
           await this.taskQueue.defer(lease, retryAt, 'dispatch-deferred');
-        } else await this.taskQueue.fail(lease, failureCode(error));
+        } else {
+          const code = failureCode(error);
+          this.note(code);
+          await this.taskQueue.fail(lease, code);
+        }
       } catch { this.note('task-result-commit-failed'); }
     }).finally(() => {
       if (this.background.get(lease.taskId) === active) this.background.delete(lease.taskId);

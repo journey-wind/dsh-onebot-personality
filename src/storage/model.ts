@@ -54,7 +54,20 @@ export const snapshotSchema = z.object({
     try { return parseConfig({ memory: value }).memory; }
     catch { ctx.addIssue({ code: 'custom', message: 'invalid persisted memory config' }); return z.NEVER; }
   }),
+  // Missing in old snapshots: keep their image understanding disabled with current safe defaults.
+  vision: z.unknown().optional().transform((value, ctx) => {
+    try { return value === undefined ? parseConfig().vision : parseConfig({ vision: value }).vision; }
+    catch { ctx.addIssue({ code: 'custom', message: 'invalid persisted vision config' }); return z.NEVER; }
+  }),
   configRevision: key, promptVersion: key, createdAt: timestamp,
+  replyExecution: z.unknown().optional().transform((value, ctx) => {
+    try {
+      return parseConfig(value === undefined ? {} : { replyExecution: value }).replyExecution;
+    } catch {
+      ctx.addIssue({ code: 'custom', message: 'invalid persisted reply execution' });
+      return z.NEVER;
+    }
+  }),
 }).strict();
 
 export const messageSchema = z.object({
@@ -149,7 +162,14 @@ export const replySchema = z.object({
   configRevision: key, authEpoch: count, bindingRevision: count,
   provenance: provenanceSchema, deadlineAt: timestamp,
   state: z.enum(['pending', 'generating', 'prepared', 'sending', 'completed', 'partial', 'unknown', 'failed', 'cancelled']),
+  /** Immutable admission marker; no default, preserving fingerprints of old records. No image payloads/URLs here. */
+  imageInput: z.boolean().optional(),
   outputHash: hash.optional(), cancellationCode: key.optional(), stageErrors: z.array(key).max(100).optional(),
+  dshTurn: z.object({
+    sessionId: key,
+    /** Observed persisted event count for diagnostics; absence or mismatch does not block new turns. */
+    completedEventCount: count.optional(),
+  }).strict().optional(),
 }).strict();
 export type ReplyRecord = z.infer<typeof replySchema>;
 

@@ -29,6 +29,32 @@ test('route pairs cannot be partial, implicit or whitespace-padded', () => {
   ]) assert.throws(() => parseConfig({ models: { router } }));
 });
 
+test('DSH session workspace accepts POSIX and Windows absolute paths without Node built-ins', () => {
+  for (const workspaceRoot of ['/workspace', '/', 'C:\\workspace', 'C:/workspace', '\\\\server\\share\\workspace', '\\workspace']) {
+    assert.doesNotThrow(() => parseConfig({ replyExecution: { backend: 'dsh-session', workspaceRoot } }), workspaceRoot);
+  }
+  for (const workspaceRoot of ['', 'workspace', './workspace', '../workspace', 'C:workspace', 'C:', 'file:///workspace']) {
+    assert.throws(() => parseConfig({ replyExecution: { backend: 'dsh-session', workspaceRoot } }),
+      { code: 'dsh-reply-workspace-root-required' }, workspaceRoot);
+  }
+  assert.doesNotThrow(() => parseConfig({ replyExecution: { backend: 'direct', workspaceRoot: '' } }));
+});
+
+test('personality tool allowlist is explicit, empty by default and rejects duplicates/transports', () => {
+  const defaults = parseConfig();
+  assert.deepEqual(defaults.personalities[0]!.allowedTools, []);
+  assert.equal(defaults.replyExecution.maxSteps, 6);
+  assert.equal(defaults.replyExecution.agentPreset, '');
+  assert.equal(parseConfig({ replyExecution: { agentPreset: 'standard' } }).replyExecution.agentPreset, 'standard');
+  const persona = { id: 'p', name: '测试', systemPrompt: 'test', allowedTools: ['web_search', 'web_fetch'] };
+  assert.deepEqual(parseConfig({ personalities: [persona], bindings: { defaultPersonalityId: 'p' } }).personalities[0]!.allowedTools,
+    ['web_search', 'web_fetch']);
+  for (const allowedTools of [['web_search', 'web_search'], ['run_code'], [' web_search'], ['*']]) {
+    assert.throws(() => parseConfig({ personalities: [{ ...persona, allowedTools }], bindings: { defaultPersonalityId: 'p' } }));
+  }
+  for (const maxSteps of [0, 33, 1.5]) assert.throws(() => parseConfig({ replyExecution: { maxSteps } }));
+});
+
 test('global explicit route drops default effort; persona inherits budget independently', () => {
   const { config, persona } = personaConfig({ models: { reply: { selection: 'explicit', provider: 'global', model: 'reply', maxOutputTokens: 500 } } });
   const route = inheritRoute({ ...persona.models.reply, timeoutMs: 3000 }, config.models.reply, defaultModel, 'reply');

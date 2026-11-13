@@ -4,8 +4,14 @@ import { Context } from '@deepseek-ai/cordis';
 import * as plugin from '../src/index.js';
 
 test('actual Cordis loads native volatile settings and body-free disabled service without business dependencies', async t => {
-  const ctx = new Context(); const fiber = ctx.plugin(plugin, {}); t.after(() => fiber.dispose());
+  const ctx = new Context();
+  const logs: Array<{ name: string; type: string; args: unknown[] }> = [];
+  ctx.logger.exporter({ levels: { default: 3 }, export: message => { logs.push(message); } });
+  const fiber = ctx.plugin(plugin, {}); t.after(() => ctx.fiber.dispose());
   await fiber.await();
+  assert.deepEqual(logs.map(({ name, type, args }) => ({ name, type, args })), [
+    { name: 'onebot-personality', type: 'debug', args: ['dsh-onebot-personality-start'] },
+  ]);
   const service = ctx.get('onebotPersonality'); assert.ok(service);
   assert.deepEqual(service.getStatus(), { state: 'disabled', implementation: 'verified', code: 'disabled-by-configuration' });
   await assert.rejects(service.retryRetain('not-a-task'), /host-runtime-not-active/);

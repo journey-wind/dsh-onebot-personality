@@ -300,11 +300,15 @@ test('only explicit status/retcode success with valid message_id confirms a send
     { data: { message_id: 1 }, extra: { action: 'send_group_msg' }, state: 'unknown', error: 'ACTION_MISMATCH' },
   ];
   for (const c of cases) {
-    const h = harness(); const socket = ready(h);
+    const reports: [string, string][] = [];
+    const h = harness({ reportError: (component, code) => { reports.push([component, code]); throw new Error('broken diagnostic sink'); } });
+    const socket = ready(h);
     const promise = h.client.prepareTextSend('private', '20002', 'body must not appear in outcomes').submit();
     socket.reply(1, c.data, { wording: 'raw gateway secret', ...c.extra });
     const outcome = await promise;
     assert.equal(outcome.state, c.state); assert.equal(outcome.code, c.error);
+    assert.deepEqual(reports, c.error ? [['transport', c.error]] : []);
+    assert.equal(h.client.getStatus().lastError, c.error);
     assert.ok(!JSON.stringify(outcome).includes('secret')); assert.ok(!JSON.stringify(outcome).includes('body'));
     h.client.dispose();
   }
@@ -345,12 +349,16 @@ test('timeout yields unknown once; reliable late replies emit metadata without r
 });
 
 test('malformed send can be resolved by a later explicit refusal without text or raw errors', async () => {
-  const h = harness(); const socket = ready(h);
+  const reports: [string, string][] = [];
+  const h = harness({ reportError: (component, code) => {
+    reports.push([component, code]); throw new Error('broken diagnostic sink');
+  } }); const socket = ready(h);
   const promise = h.client.prepareTextSend('private', '20002', 'body').submit();
   socket.reply(1, {}, { status: 'async' });
   assert.deepEqual(await promise, { state: 'unknown', code: 'MALFORMED_RESPONSE' });
   socket.reply(1, {}, { status: 'failed', retcode: 500, message: 'secret' });
   assert.deepEqual(h.late[0]!.outcome, { state: 'failed', code: 'ACTION_REJECTED' });
+  assert.deepEqual(reports, [['transport', 'MALFORMED_RESPONSE'], ['transport', 'ACTION_REJECTED']]);
   h.client.dispose();
 });
 
@@ -398,11 +406,15 @@ test('synchronous send reply is correlated and reentrant submit remains single-u
 });
 
 test('pending cap fails before network; handle is single-use even after capacity recovers', async () => {
-  const h = harness({ maxPending: 1 }); const socket = ready(h);
+  const reports: [string, string][] = [];
+  const h = harness({ maxPending: 1, reportError: (component, code) => {
+    reports.push([component, code]); throw new Error('broken diagnostic sink');
+  } }); const socket = ready(h);
   const inFlight = h.client.getGroupMemberInfo('30003', '20002');
   const prepared = h.client.prepareTextSend('private', '20002', 'body');
   const refused = prepared.submit();
   assert.deepEqual(await refused, { state: 'failed', code: 'TOO_MANY_PENDING' });
+  assert.deepEqual(reports, [['transport', 'TOO_MANY_PENDING']]);
   assert.equal(socket.sent.length, 2);
   await assert.rejects(h.client.getGroupMemberInfo('30004', '20002'), code('TOO_MANY_PENDING'));
   socket.reply(1, { group_id: 30003, user_id: 20002 }); await inFlight;
@@ -410,7 +422,10 @@ test('pending cap fails before network; handle is single-use even after capacity
 });
 
 test('disconnect invalidates epoch, rejects member read, settles submitted unknown and never replays', async () => {
-  const h = harness(); const socket = ready(h);
+  const reports: [string, string][] = [];
+  const h = harness({ reportError: (component, code) => {
+    reports.push([component, code]); throw new Error('broken diagnostic sink');
+  } }); const socket = ready(h);
   const oldIdentity = h.client.identity!;
   const oldCallbacks = socket.snapshot('message');
   const unsubmitted = h.client.prepareTextSend('private', '20002', 'never submitted');
@@ -424,6 +439,7 @@ test('disconnect invalidates epoch, rejects member read, settles submitted unkno
   assert.equal(next.sent.length, 1); assert.equal(h.client.getStatus().state, 'ready');
   assert.notEqual(h.client.identity!.connectionEpoch, oldIdentity.connectionEpoch);
   assert.deepEqual(await unsubmitted.submit(), { state: 'failed', code: 'STALE_CONNECTION' });
+  assert.ok(reports.some(([component, code]) => component === 'transport' && code === 'STALE_CONNECTION'));
   assert.equal(submitted.submit(), send); assert.equal(next.sent.length, 1);
   const newPrepared = h.client.prepareTextSend('group', '30003', 'new request');
   const newSend = newPrepared.submit();
@@ -526,6 +542,39 @@ test('invalid JSON, binary, invalid UTF-8, primitive JSON and invalid buffer dat
   socket.emit('message', new Uint8Array(encoded), false);
   socket.emit('message', new Uint8Array(encoded).buffer, false);
   assert.equal(h.events.length, 3); h.client.dispose();
+});
+
+test('fixed transport diagnostics survive throwing reporters across reconnect, block, frames and callback failures', async () => {
+  const reports: [string, string][] = [];
+  const reportError = (component: string, code: string) => {
+    reports.push([component, code]); throw new Error('broken diagnostic sink');
+  };
+  const h = harness({ reportError, onEvent: () => { throw new Error('private callback body'); } });
+  const socket = ready(h);
+  socket.emit('message', '{ private invalid frame', false);
+  socket.frame(event());
+  assert.equal(h.client.getStatus().state, 'ready');
+  socket.close();
+  assert.equal(h.client.getStatus().state, 'reconnecting');
+  h.clock.advance(10);
+  const next = h.sockets[1]!; next.open(); next.reply(0, { user_id: 10002 });
+  assert.equal(h.client.getStatus().state, 'blocked');
+  assert.deepEqual(reports, [
+    ['transport', 'INVALID_FRAME'], ['transport', 'CALLBACK_FAILED'],
+    ['transport', 'DISCONNECTED'], ['transport', 'IDENTITY_MISMATCH'],
+  ]);
+  h.client.dispose(); assert.equal(h.clock.timers.size, 0);
+
+  reports.length = 0;
+  const late = harness({ reportError, onLateSendOutcome: async () => { throw new Error('private late callback'); } });
+  const lateSocket = ready(late);
+  const submitted = late.client.prepareTextSend('private', '20002', 'private payload').submit();
+  late.clock.advance(50); assert.deepEqual(await submitted, { state: 'unknown', code: 'TIMEOUT' });
+  lateSocket.reply(1, { message_id: 1 });
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(late.client.getStatus().state, 'ready');
+  assert.deepEqual(reports, [['transport', 'TIMEOUT'], ['transport', 'CALLBACK_FAILED']]);
+  late.client.dispose();
 });
 
 test('callback failure is contained as fixed metadata and factory errors never expose URL/token/cause', async () => {

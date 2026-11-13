@@ -300,6 +300,23 @@ export function normalizeSegments(message: unknown, options: SegmentOptions = {}
   if (serializedBytes(message) > limits.maxEventBytes) fail('EVENT_TOO_LARGE', 'The message exceeds its byte limit.');
   return normalizeWireSegments(message, options, limits);
 }
+/** Transient direct-image locator; never include this in a SanitizedEvent or model JSON. */
+export interface ImageCandidate { readonly index: number; readonly url?: string }
+export function extractImageCandidates(message: unknown, options: SegmentOptions = {}): readonly ImageCandidate[] {
+  // The same parser and limits as normal admission. No traversal of quotes, forwards or card bodies.
+  normalizeSegments(message, options);
+  const limits = inboundLimits(options.limits);
+  const wire = typeof message === 'string' ? cqWireSegments(message, limits.maxSegments) : message as WireSegment[];
+  const result: ImageCandidate[] = [];
+  for (const segment of wire) {
+    if (segment.type !== 'image') continue;
+    const url = segment.data.url;
+    const valid = typeof url === 'string' && url.length > 0 && url.length <= 8192
+      && sanitizeSecrets(url, options.knownSecrets) === url;
+    result.push({ index: result.length + 1, ...(valid ? { url } : {}) });
+  }
+  return result;
+}
 export function parseCQMessage(message: string, options: SegmentOptions = {}): NormalizedSegment[] {
   if (typeof message !== 'string') fail('INVALID_CQ', 'A CQ message must be text.');
   return normalizeSegments(message, options);

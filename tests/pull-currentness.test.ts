@@ -29,6 +29,7 @@ test('queued microtask invalidation after async authorization blocks body serial
   await assert.rejects(new StageCaller(llm).text('retain', 'extract', payload, {
     snapshot, budget: new CallBudget(Date.now() + 20_000, 8, 100_000, false), signal: new AbortController().signal,
     authorize: async () => { queueMicrotask(() => { valid = false; }); }, validateLive: () => valid,
+    reportError: () => {}, // Diagnostics must not read the body after failed authorization either.
   }), /authorization-invalid/);
   assert.equal(bodyReads, 0); assert.equal(prepared, 0);
 });

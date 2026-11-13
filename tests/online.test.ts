@@ -10,6 +10,11 @@ import { RecallEngine, RecallError } from '../src/memory/recall.js';
 import { LivePolicy } from '../src/policy/live.js';
 import { Outbox } from '../src/runtime/outbox.js';
 import { OnlinePipeline } from '../src/runtime/online.js';
+import { Context } from '@deepseek-ai/cordis';
+import { createErrorReporter } from '../src/runtime/error-log.js';
+import type { ErrorReporter } from '../src/runtime/error-log.js';
+import type { ErrorDiagnostic } from '../src/runtime/diagnostics.js';
+import { RuntimeError } from '../src/runtime/configuration.js';
 import { RetainTaskQueue } from '../src/runtime/tasks.js';
 import type { OneBotClient, PreparedSend, ReadyIdentity } from '../src/onebot/client.js';
 import { runtimeFixture } from './helpers/runtime.js';
@@ -62,7 +67,7 @@ function reply(data: Record<string, unknown>): Output {
   const evidence = data.evidence as { evidenceId: string; text: string }[];
   return { text: evidence.length ? `你说过喜欢红茶。[[cite:${evidence[0]!.evidenceId}]]` : '没有已授权记忆证据，我不知道。' };
 }
-async function fixture(seed = false, input: Record<string, unknown> = {}) {
+async function fixture(seed = false, input: Record<string, unknown> = {}, reportError?: ErrorReporter) {
   const f = await runtimeFixture(input);
   const first = await f.admit({ message_id: '1', message: [{ type: 'text', data: { text: seed ? '小忆 我喜欢红茶' : '小忆 你好' } }] });
   assert.equal(first.status, 'accepted');
@@ -96,10 +101,73 @@ async function fixture(seed = false, input: Record<string, unknown> = {}) {
     } });
   const llm = new ScriptedLlm();
   const recall = new RecallEngine(f.repository, adapter, policy, { readConfiguration: () => f.current, now: () => f.now });
-  const pipeline = new OnlinePipeline(f.repository, policy, recall, new StageCaller(llm), outbox, { signal: abort.signal, now: () => f.now });
+  const pipeline = new OnlinePipeline(f.repository, policy, recall, new StageCaller(llm), outbox, { signal: abort.signal, now: () => f.now,
+    ...(reportError ? { reportError } : {}) });
   return { f, service, adapter, memoryId, replyId, transport, abort, policy, outbox, llm, recall, pipeline,
     models: () => llm.calls.map(call => call.model) };
 }
+
+test('raw provider diagnostics reach the host logger with reply context but never enter durable business errors', async t => {
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const rows: Array<{ component: string; code: string; diagnostic?: ErrorDiagnostic }> = [];
+  ctx.logger.exporter({ export: message => {
+    assert.equal(message.name, 'onebot-personality');
+    assert.equal(message.type, 'error');
+    rows.push(message.args[0]);
+  } });
+  const s = await fixture(false, {}, createErrorReporter(ctx.logger('onebot-personality')));
+  s.llm.put('router', { text: '{"mode":"chat"}' });
+  s.llm.put('reply', () => { throw Object.assign(new Error('Request failed 429 Bearer PRIVATE_KEY body={"prompt":"private text"}'), {
+    status: 429, cause: Object.assign(new Error('socket'), { code: 'ECONNRESET' }),
+  }); });
+  const result = await s.pipeline.run(s.replyId);
+  assert.equal(result.state, 'failed');
+  assert.deepEqual(result.stageErrors, ['reply:provider-or-authorization-error']);
+  const original = rows.find(row => row.component === 'llm');
+  assert.ok(original?.diagnostic);
+  assert.equal(original.code, 'reply:provider-or-authorization-error');
+  assert.equal(original.diagnostic.replyId, s.replyId);
+  assert.equal(original.diagnostic.stage, 'reply');
+  assert.equal(original.diagnostic.phase, 'stream');
+  assert.equal(original.diagnostic.httpStatus, 429);
+  assert.equal(original.diagnostic.networkCode, 'ECONNRESET');
+  assert.equal(original.diagnostic.cancelled, false);
+  assert.equal(original.diagnostic.deadlineExceeded, false);
+  assert.equal(original.diagnostic.internalCode, 'provider-or-authorization-error');
+  assert.ok(original.diagnostic.stack?.includes('PRIVATE_KEY'));
+  assert.ok(original.diagnostic.stack?.includes('private text'));
+  const raw = JSON.stringify(rows, (key, value: unknown) => key === 'stack' ? undefined : value);
+  assert.ok(!raw.includes('PRIVATE_KEY')); assert.ok(!raw.includes('private text'));
+  const business = JSON.stringify(s.f.repository.read());
+  assert.ok(!business.includes('Request failed 429')); assert.ok(!business.includes('httpStatus'));
+});
+
+test('online outbox failures identify the internal exception and exact phase without changing durable codes', async () => {
+  const rows: ErrorDiagnostic[] = [];
+  const s = await fixture(false, {}, (_component, _code, details) => { if (details) rows.push(details); });
+  s.llm.put('router', { text: '{"mode":"chat"}' }); s.llm.put('reply', { text: 'answer' });
+  s.outbox.prepare = async () => { throw new RuntimeError('reply-guard-mismatch'); };
+  const result = await s.pipeline.run(s.replyId);
+  assert.equal(result.cancellationCode, 'online:authorization-or-runtime-error');
+  const detail = rows.find(row => row.phase === 'outbox-prepare'); assert.ok(detail);
+  assert.equal(detail.replyId, s.replyId); assert.equal(detail.stage, 'reply');
+  assert.equal(detail.internalType, 'RuntimeError'); assert.equal(detail.internalCode, 'reply-guard-mismatch');
+  assert.equal(detail.cancelled, false); assert.equal(detail.deadlineExceeded, false);
+});
+
+test('online cancellation and elapsed deadline are explicit independent context flags', async () => {
+  for (const expired of [false, true]) {
+    const rows: ErrorDiagnostic[] = [];
+    const s = await fixture(false, {}, (_component, _code, details) => { if (details) rows.push(details); });
+    if (expired) s.f.advance(120_000);
+    else s.abort.abort(new Error('private abort reason'));
+    const result = await s.pipeline.run(s.replyId);
+    assert.equal(result.state, 'cancelled');
+    assert.equal(rows[0]?.replyId, s.replyId); assert.equal(rows[0]?.phase, 'admission');
+    assert.equal(rows[0]?.cancelled, !expired); assert.equal(rows[0]?.deadlineExceeded, expired);
+  }
+});
 
 test('chat uses router then reply only, never waits retain or touches knowledge, and queues confirmed experience', async () => {
   const s = await fixture();
@@ -113,6 +181,46 @@ test('chat uses router then reply only, never waits retain or touches knowledge,
   assert.equal(tasks.filter(task => task.kind === 'experience').length, 1);
   assert.ok(s.llm.calls.every(call => call.tools === undefined && call.purpose === undefined));
 });
+
+for (const previousCount of [undefined, 0, 1_000_000]) {
+  test(`DSH online reply continues past an old failed intent with diagnostic count ${previousCount}`, async () => {
+    const s = await fixture(false, {
+      replyExecution: { backend: 'dsh-session', workspaceRoot: 'C:\\test-dsh-reply' },
+      budgets: { recentMessages: 0 },
+    });
+    const sessionId = 'onebot-personality-existing';
+    const old = s.f.repository.read().replies[s.replyId]!;
+    await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
+      const reply = draft.replies[s.replyId]!;
+      reply.state = 'failed'; reply.cancellationCode = 'reply:dsh-checkpoint-unavailable';
+      reply.dshTurn = { sessionId, ...(previousCount === undefined ? {} : { completedEventCount: previousCount }) };
+    });
+    const next = await s.f.admit({ message_id: 'new-dsh-input', message: [{ type: 'text', data: { text: '小忆 新消息' } }] });
+    assert.ok(next.status === 'accepted' && next.replyId);
+    let calls = 0;
+    const pipeline = new OnlinePipeline(s.f.repository, s.policy, s.recall, new StageCaller(s.llm), s.outbox, {
+      signal: s.abort.signal, now: () => s.f.now,
+      generateDshReply: async input => {
+        calls++;
+        const checkpoint = await input.prepareSession(sessionId, input.context.signal);
+        assert.equal(checkpoint.previousEventCount, previousCount);
+        await checkpoint.recordIntent();
+        const record = s.f.repository.read().replies[next.replyId!]!;
+        assert.ok(record.provenance.messageKeys.includes(old.messageKey), 'old session input provenance must still be tracked');
+        await checkpoint.recordCompletion(42);
+        return '新消息的回复';
+      },
+    });
+    s.llm.put('router', { text: '{"mode":"chat"}' });
+    const result = await pipeline.run(next.replyId);
+    assert.equal(result.state, 'completed');
+    assert.equal(result.dshTurn?.completedEventCount, 42);
+    assert.equal(s.f.repository.read().replies[s.replyId]!.state, 'failed', 'old failed reply is not replayed or rewritten');
+    assert.deepEqual(s.transport.sent, ['新消息的回复']);
+    await pipeline.run(next.replyId);
+    assert.equal(calls, 1, 'a completed new reply is not replayed');
+  });
+}
 
 test('recall plans, reads authorized evidence, validates digest and replies on four distinct stage calls', async () => {
   const s = await fixture(true);
@@ -231,12 +339,17 @@ test('citation subset cannot shrink dependencies already supplied to recall or r
 });
 
 test('router malformed output repairs only router once then degrades to recall without provider fallback', async () => {
-  const s = await fixture(true);
+  const reports: [string, string][] = [];
+  const s = await fixture(true, {}, (component, code) => {
+    reports.push([component, code]); throw new Error('broken diagnostic sink');
+  });
   s.llm.put('router', { text: 'bad' }, { text: '{"mode":"shell","bankId":"private"}' });
   s.llm.put('recall', plan, digest); s.llm.put('reply', reply);
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed'); assert.deepEqual(s.models(), ['router', 'router', 'recall', 'recall', 'reply']);
   assert.ok(result.stageErrors?.includes('router:invalid-structured-output'));
+  assert.deepEqual(reports, [['llm', 'router:invalid-structured-output'], ['llm', 'router:invalid-structured-output'],
+    ['online', 'router:invalid-structured-output']]);
 });
 
 test('recall planning failure uses bounded literal query, not model-specified bank or document IDs', async () => {
@@ -291,10 +404,17 @@ test('reflect failure preserves recall evidence and still uses the independent r
 
 for (const failure of ['incomplete', 'fake-citation'] as const) {
   test(`reply ${failure} never persists a sendable partial or creates experience`, async () => {
-    const s = await fixture(); s.llm.put('router', { text: '{"mode":"chat"}' });
+    const reports: [string, string][] = [];
+    const s = await fixture(false, {}, (component, code) => {
+      reports.push([component, code]); throw new Error('broken diagnostic sink');
+    });
+    s.llm.put('router', { text: '{"mode":"chat"}' });
     s.llm.put('reply', failure === 'incomplete' ? { text: 'partial', finish: 'max-tokens' } : { text: '伪引用 [[cite:not-provided]]' });
     const result = await s.pipeline.run(s.replyId);
     assert.equal(result.state, 'failed'); assert.equal(s.transport.sent.length, 0);
+    assert.deepEqual(reports, failure === 'incomplete'
+      ? [['llm', result.cancellationCode!], ['online', result.cancellationCode!]]
+      : [['online', result.cancellationCode!]]);
     assert.equal(Object.keys(s.f.repository.read().segments).length, 0);
     assert.equal(Object.values(s.f.repository.read().tasks).filter(task => task.kind === 'experience').length, 0);
   });

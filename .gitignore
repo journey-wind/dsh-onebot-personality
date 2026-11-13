@@ -5,3 +5,4 @@ coverage/
 .validation/
 .private/
 artifacts/
+logs/

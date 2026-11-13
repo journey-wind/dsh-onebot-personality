@@ -48,7 +48,8 @@ export async function runtimeFixture(input: Record<string, unknown> = {}) {
       await routeHook();
       signal.throwIfAborted();
       return Object.fromEntries(STAGES.map(stage => [stage,
-        inheritRoute(persona.models[stage], config.models[stage], { provider: 'mock', model: stage }, stage),
+        inheritRoute(persona.models[stage], config.models[stage], { provider: 'mock', model: stage }, stage,
+          { classifyImages: config.vision.enabled && config.vision.classifyWithRouter }),
       ])) as FiveRoutes;
     },
   });

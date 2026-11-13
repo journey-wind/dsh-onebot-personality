@@ -16,7 +16,7 @@ export function materializeSnapshot(value: unknown): ConfigSnapshot {
         ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }) };
     }
     return freezeDeep({ id: parsed.id, personality: parsed.personality, routes,
-      budgets: parsed.budgets, memory: parsed.memory, configRevision: parsed.configRevision,
-      promptVersion: parsed.promptVersion, createdAt: parsed.createdAt });
+      budgets: parsed.budgets, memory: parsed.memory, vision: parsed.vision, configRevision: parsed.configRevision,
+      promptVersion: parsed.promptVersion, createdAt: parsed.createdAt, replyExecution: parsed.replyExecution });
   } catch { throw new RuntimeError('invalid-persisted-snapshot'); }
 }

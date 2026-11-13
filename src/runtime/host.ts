@@ -3,6 +3,8 @@ import type { ConfigurationReader, CurrentConfiguration } from './configuration.
 import type { OwnedRuntime } from './bootstrap.js';
 import type { RuntimeSession } from './session.js';
 import { ConfigurationObservations } from './observations.js';
+import { reportError } from './error-log.js';
+import type { ErrorReporter } from './error-log.js';
 
 export interface HostStatus {
   state: 'disabled' | 'blocked' | 'starting' | 'running' | 'stopped';
@@ -12,10 +14,15 @@ export interface HostStatus {
 export interface HostControllerOptions {
   readConfiguration: ConfigurationReader;
   isScopeLive: () => boolean;
+
+  /** Presence of one currently active reply-host generation; no resource acquisition. */
+  readReplyHostGeneration?: () => symbol | undefined;
+
   /** Local resource acquisition must honor cancellation and close any late acquired handles. */
   open: (observed: CurrentConfiguration, signal: AbortSignal, observations: ConfigurationObservations) => Promise<OwnedRuntime>;
   observations?: ConfigurationObservations;
   activationVerified: boolean;
+  reportError?: ErrorReporter;
   schedule?: (callback: () => void, ms: number) => () => void;
 }
 interface Active { observed: CurrentConfiguration; handle: OwnedRuntime; controller: AbortController }
@@ -25,6 +32,8 @@ interface Active { observed: CurrentConfiguration; handle: OwnedRuntime; control
 export class HostController {
   private started = false;
   private stopped = false;
+  /** One readiness-triggered retry per generation and configuration target. */
+  private replyHostRetryGeneration: symbol | undefined;
   private desired: CurrentConfiguration | undefined;
   private active: Active | undefined;
   private opening: AbortController | undefined;
@@ -43,13 +52,14 @@ export class HostController {
     this.observeConfiguration(current);
     return current;
   }
+  private note(code: string): void { reportError(this.options.reportError, 'host', code); }
   private scopeLive(): boolean { try { return !this.stopped && this.options.isScopeLive(); } catch { return false; } }
   private same(left: CurrentConfiguration | undefined, right: CurrentConfiguration | undefined): boolean {
     return left === right || (!!left && !!right && left.config === right.config && left.revision === right.revision);
   }
   private fence(): void {
     this.opening?.abort(); this.active?.controller.abort();
-    if (this.active) void this.active.handle.session.stop().catch(() => {});
+    if (this.active) void this.active.handle.session.stop().catch(() => this.note('session-stop-failed'));
   }
   start(): void {
     if (this.started || this.stopped) throw new RuntimeError('host-controller-already-started');
@@ -63,22 +73,43 @@ export class HostController {
     try {
       if (this.options.schedule) this.cancelTimer = this.options.schedule(callback, ms);
       else { const timer = setTimeout(callback, ms); timer.unref(); this.cancelTimer = () => clearTimeout(timer); }
-    } catch { this.phase = 'blocked'; this.code = 'host-scheduler-failed'; void this.stop().catch(() => {}); }
+    } catch { this.phase = 'blocked'; this.code = 'host-scheduler-failed'; this.note(this.code); void this.stop().catch(() => this.note('host-stop-failed')); }
   }
+
   private poll(): void {
-    if (!this.scopeLive()) { void this.stop().catch(() => {}); return; }
-    let next: CurrentConfiguration | undefined;
-    try { next = this.readConfiguration(); }
-    catch { this.phase = 'blocked'; this.code = 'invalid-current-configuration'; }
-    if (!this.same(this.desired, next)) {
-      this.desired = next; this.fence(); this.request();
+    if (!this.scopeLive()) {
+      void this.stop().catch(() => { });
+      return;
     }
+
+    let next: CurrentConfiguration | undefined;
+    try {
+      next = this.readConfiguration();
+    } catch {
+      if (this.code !== 'invalid-current-configuration') this.note('invalid-current-configuration');
+      this.phase = 'blocked';
+      this.code = 'invalid-current-configuration';
+    }
+
+    if (!this.same(this.desired, next)) {
+      this.desired = next;
+
+      // A new configuration gets its own readiness-retry allowance.
+      this.replyHostRetryGeneration = undefined;
+
+      this.fence();
+      this.request();
+    } else {
+      this.retryWhenReplyHostReady(next);
+    }
+
     this.arm();
   }
+  
   private request(): void {
     if (this.pump || !this.scopeLive()) return;
     const operation = Promise.resolve().then(() => this.reconcile()).catch(() => {
-      this.phase = 'blocked'; this.code = 'host-runtime-reconcile-failed'; this.fence();
+      this.phase = 'blocked'; this.code = 'host-runtime-reconcile-failed'; this.note(this.code); this.fence();
     }).finally(() => { if (this.pump === operation) this.pump = undefined; });
     this.pump = operation;
   }
@@ -86,7 +117,8 @@ export class HostController {
     const active = this.active;
     if (!active) return;
     active.controller.abort();
-    await active.handle.close(); // Keep the reference on error; never open a second owner on uncertain teardown.
+    try { await active.handle.close(); } // Keep the reference on error; never open a second owner on uncertain teardown.
+    catch (error) { this.note('owned-runtime-close-failed'); throw error; }
     if (this.active === active) this.active = undefined;
   }
   private async reconcile(): Promise<void> {
@@ -103,11 +135,16 @@ export class HostController {
       this.phase = 'starting'; this.code = 'runtime-starting';
       let handle: OwnedRuntime;
       try { handle = await this.options.open(target, controller.signal, this.observations); }
-      catch {
+      catch (error) {
         if (this.opening === controller) this.opening = undefined;
         if (!this.scopeLive()) return;
         if (!this.same(target, this.desired) || controller.signal.aborted) continue;
-        this.phase = 'blocked'; this.code = 'owned-runtime-startup-failed'; return;
+        this.phase = 'blocked';
+        // Preserve only this known readiness code so the existing generation retry can run.
+        this.code = error instanceof RuntimeError && error.code === 'dsh-reply-host-unavailable'
+          ? error.code : 'owned-runtime-startup-failed';
+        this.note(error instanceof RuntimeError ? error.code : this.code);
+        return;
       }
       if (this.opening === controller) this.opening = undefined;
       let current: CurrentConfiguration | undefined;
@@ -142,8 +179,10 @@ export class HostController {
         return { state: runtime.phase === 'running' ? 'running' : 'blocked', code: runtime.phase === 'running' ? this.code : 'session-not-running', runtime };
       } catch { return { state: 'blocked', code: 'runtime-status-unavailable' }; }
     }
-    return { state: this.phase === 'running' || this.phase === 'disabled' ? 'starting' : this.phase,
-      code: this.phase === 'disabled' ? 'awaiting-runtime-reconcile' : this.code };
+    return {
+      state: this.phase === 'running' || this.phase === 'disabled' ? 'starting' : this.phase,
+      code: this.phase === 'disabled' ? 'awaiting-runtime-reconcile' : this.code
+    };
   }
   private session(): RuntimeSession {
     const current = this.readConfiguration();
@@ -166,5 +205,42 @@ export class HostController {
     this.fence();
     this.closing = (async () => { await this.pump; await this.closeActive(); this.phase = 'stopped'; })();
     return this.closing;
+  }
+
+  private retryWhenReplyHostReady(
+    current: CurrentConfiguration | undefined,
+  ): void {
+    // Only recover the exact missing-capability startup failure.
+    if (
+      !current ||
+      !current.config.onebot.enabled ||
+      current.config.replyExecution.backend !== 'dsh-session' ||
+      this.phase !== 'blocked' ||
+      this.code !== 'dsh-reply-host-unavailable' ||
+      this.active ||
+      this.opening ||
+      this.pump
+    ) {
+      return;
+    }
+
+    let generation: symbol | undefined;
+    try {
+      generation = this.options.readReplyHostGeneration?.();
+    } catch {
+      // An unavailable lookup cannot authorize a restart.
+      return;
+    }
+
+    if (
+      generation === undefined ||
+      generation === this.replyHostRetryGeneration
+    ) {
+      return;
+    }
+
+    // Consume this generation BEFORE scheduling, avoiding duplicate retries.
+    this.replyHostRetryGeneration = generation;
+    this.request();
   }
 }

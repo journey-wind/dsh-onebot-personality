@@ -39,6 +39,7 @@ test('offline tar verifier validates exports/resources and rejects traversal, li
   const verifier = await import(verifierUrl);
   assert.equal(typeof verifier.inspectTarball, 'function');
   const names = ['package.json', 'dist/src/index.js', 'dist/src/index.d.ts', 'cordis.patch.yml', 'LICENSE', 'lockfiles/dependencies.yaml',
+    'dist/client.js', 'dist/client.js.map', 'dist/src/client/index.d.ts', 'dist/src/logger.js', 'dist/src/logger.d.ts',
     'scripts/probe-snowluma.mjs', 'scripts/verify-package.mjs', 'locale/en.json', 'locale/zh.json', 'icon.svg'];
   const entries = await Promise.all(names.map(async name => ({ name: `package/${name}`, text: await readFile(new URL(name, project), 'utf8') })));
   const result = verifier.inspectTarball(archive(entries));
@@ -51,6 +52,9 @@ test('offline tar verifier validates exports/resources and rejects traversal, li
     { name: 'package/key.txt', text: '-----BEGIN ' + 'RSA ' + 'PRIVATE KEY-----' },
     { name: 'package/package.json', text: '{}' },
   ]) assert.throws(() => verifier.inspectTarball(archive([...entries, entry])));
+  assert.throws(() => verifier.inspectTarball(archive(entries.filter(entry => entry.name !== 'package/dist/client.js'))));
+  assert.throws(() => verifier.inspectTarball(archive(entries.map(entry => entry.name === 'package/dist/client.js'
+    ? { ...entry, text: 'export const apply = () => {};' } : entry))));
   const corrupt = archive(entries); corrupt[15] = corrupt[15]! ^ 255;
   assert.throws(() => verifier.inspectTarball(corrupt));
 });

@@ -1,4 +1,5 @@
 import type { Context, Volatile } from '@deepseek-ai/cordis';
+import { createErrorReporter } from './runtime/error-log.js';
 import type { PluginConfig } from './config.js';
 import { ACTIVATION_VERIFIED, openOwnedRuntime } from './runtime/bootstrap.js';
 import { RuntimeError } from './runtime/configuration.js';
@@ -27,9 +28,21 @@ function live(ctx: Context): boolean { return ctx.fiber.state === 1 || ctx.fiber
 /** Native metadata surface is always available. Runtime stays refused until actual release verification.
  * Injected callback scope owns the ONE ordered disposer; no shared Host service is closed. */
 export function apply(ctx: Context, reference: Volatile<PluginConfig>): void {
+
+  const logger = ctx.logger(name);
+  logger.debug('dsh-onebot-personality-start');
+  // Independent of owned storage: startup failures must be observable before a DB can open.
+  const report = createErrorReporter(logger);
   const observations = new ConfigurationObservations();
   const rawRead = configurationReader(reference);
-  const read = () => { const current = rawRead(); observations.observe(current); return current; };
+  let configurationFailed = false;
+  const read = () => {
+    try { const current = rawRead(); observations.observe(current); configurationFailed = false; return current; }
+    catch (error) {
+      if (!configurationFailed) report('configuration', 'invalid-current-configuration');
+      configurationFailed = true; throw error;
+    }
+  };
   if (read().config.onebot.enabled && !ACTIVATION_VERIFIED) throw new RuntimeError('development-verification-required');
   let controller: HostController | undefined;
   const requireController = () => {
@@ -53,13 +66,24 @@ export function apply(ctx: Context, reference: Volatile<PluginConfig>): void {
   };
   ctx.provide('onebotPersonality', service);
   if (!ACTIVATION_VERIFIED) return; // No dependencies, timer, socket, model, DB or HTTP endpoint in development hold.
+  ctx.inject(['llm', 'agents', 'agentLoop', 'sessions', 'sessionPersistence', 'workspaceRegistry', 'systemPrompt', 'tools'], async replyCtx => {
+    const { installDshReplyHost } =
+      await import('./llm/dsh-reply.js');
+
+    const host = installDshReplyHost(replyCtx);
+    replyCtx.provide('onebotDshReplyHost', host);
+  });
+
   ctx.inject(['storage', 'llm', 'agentDefaultModel', 'knowledge'], depCtx => {
     depCtx.effect(() => {
       const scopeLive = () => live(ctx) && live(depCtx);
       const quota = new ProviderQuota({ readLimits: () => read().config.budgets });
-      const instance = new HostController({ readConfiguration: read, isScopeLive: scopeLive,
+      const instance = new HostController({
+        readConfiguration: read, isScopeLive: scopeLive, reportError: report,
         activationVerified: ACTIVATION_VERIFIED, observations,
-        open: (observed, signal, journal) => openOwnedRuntime(depCtx, read, signal, scopeLive, quota, observed, journal) });
+        readReplyHostGeneration: () =>  depCtx.get('onebotDshReplyHost')?.generation,
+        open: (observed, signal, journal) => openOwnedRuntime(depCtx, read, signal, scopeLive, quota, observed, journal, report)
+      });
       controller = instance;
       instance.start(); // Schedules only; resource acquisition cannot precede registering this synchronous disposer.
       return () => {

@@ -5,6 +5,12 @@
     "token": "",
     "expectedSelfId": ""
   },
+  "replyExecution": {
+    "backend": "dsh-session",
+    "workspaceRoot": "D:/dsh-workspaces/qq-replies",
+    "maxInputTokens": 24576
+  },
   "persistence": { "directory": "", "privateDirectoryReady": false },
   "allow": { "groupIds": [], "privateUserIds": [] }
 }
+

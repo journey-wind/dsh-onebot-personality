@@ -194,6 +194,8 @@ function recoverTransient(state: ControlState, ownerId: string, now: number): vo
     }
   }
   for (const segment of Object.values(state.segments)) {
+    // No online replay after restart. Never preserve image-derived output as durable experience/history.
+    if (state.replies[segment.replyId]?.imageInput) delete segment.text;
     if (segment.state === 'sending') {
       segment.state = 'unknown';
       segment.errorCode = 'restart-after-possible-submit';
@@ -260,6 +262,9 @@ function assertGuardedChanges(before: ControlState, draft: ControlState, guard: 
   }
   for (const [taskId, task] of Object.entries(draft.tasks)) {
     const old = before.tasks[taskId];
+    if (task.kind === 'experience' && task.segmentId && draft.replies[draft.segments[task.segmentId]?.replyId ?? '']?.imageInput) {
+      throw new StorageError('image-reply-experience-forbidden');
+    }
     if (old && (task.kind !== old.kind || task.bankKey !== old.bankKey || task.snapshotId !== old.snapshotId
       || task.routeFingerprint !== old.routeFingerprint || task.messageKey !== old.messageKey || task.segmentId !== old.segmentId
       || task.templateId !== old.templateId || task.scopeKey !== old.scopeKey)) {
@@ -319,6 +324,7 @@ function assertGuardedChanges(before: ControlState, draft: ControlState, guard: 
   }
   for (const [replyId, reply] of Object.entries(draft.replies)) {
     const old = before.replies[replyId];
+    if (old && reply.imageInput !== old.imageInput) throw new StorageError('reply-image-input-is-immutable');
     if (!old || fingerprint(old.provenance) !== fingerprint(reply.provenance) || (reply.outputHash !== undefined && reply.outputHash !== old.outputHash)) check(reply.provenance);
   }
   for (const [segmentId, segment] of Object.entries(draft.segments)) {

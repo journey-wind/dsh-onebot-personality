@@ -200,6 +200,7 @@ export class Ingress {
           replyId, messageKey: message.idempotencyKey, snapshotId: snapshot.id, bankKey,
           configRevision: observed.revision, authEpoch: draft.authEpoch, bindingRevision: draft.bindingRevision,
           provenance, deadlineAt: receivedAt + config.budgets.onlineDeadlineMs, state: 'pending',
+          ...(config.vision.enabled && safe.segments.some(segment => segment.type === 'metadata' && segment.kind === 'image') ? { imageInput: true } : {}),
         };
         return { status: 'accepted', messageKey: message.idempotencyKey, retainTaskId, ...(replyId ? { replyId } : {}) };
       });

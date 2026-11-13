@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-这是独立Host bundle，不修改DSH、SnowLuma或其他插件。默认不连接QQ，不提供任意Agent工具。完整mock/原生兼容测试、真实Native入口及隔离安装流程已执行，开发硬拒绝已解除；默认配置仍disabled，安装成功不代表已经授权自动回复。以[验证记录](verification.md)和[发布前事项](open-issues.md)为准。
+这是独立 bundle，包含 Host 与[Web 配置页](web-configuration.md)，不修改DSH、SnowLuma或其他插件。默认不连接QQ，不提供任意Agent工具。完整mock/原生兼容测试、真实Native入口及隔离安装流程已执行，开发硬拒绝已解除；默认配置仍disabled，安装成功不代表已经授权自动回复。以[验证记录](verification.md)和[发布前事项](open-issues.md)为准。
 
 当前profile未安装本包。只读SnowLuma探测是单独的限时工具，已验证账号和1个协议元事件，未验证真实群/私聊消息，也没有开启人格回复。[只读命令与隐私边界](snowluma.md)可以独立使用。
 
@@ -18,6 +18,7 @@
 - models：router/recall/reflect/retain/reply独立。显式路由必须成对填写已注册provider与model；人格可逐槽继承或覆盖。空effort采用该路由默认值，不把旧模型effort强行带到新模型。不能填写任意API endpoint或密钥。
 - persistence.directory：独立可信本地绝对目录，不使用SnowLuma目录、会话cwd或共享宿主数据库。privateDirectoryReady是部署者完成外部权限检查的声明，不能代替Windows owner-only DACL验证。不要给不可信用户改父目录/创建junction的权限。
 - budgets：在线/后台独立预算与容量，目录低磁盘/队列满会明确阻断；数字不是吞吐承诺。大库全枚举仍可能耗时。
+- vision：默认关闭。启用前需明确确认图片外发和 Host 附件持久化风险，配置精确 HTTPS 图片来源域名，并在 Host 挂载兼容的附件服务；reply 必须是明确支持 image 输入和上下文窗口的已注册模型；专用图片计价缺失时使用明确估算，不因此禁用图片。另行开启 `vision.classifyWithRouter` 会授权原图发给 router：表情包直达 reply，事实描述供 recall/reflect 检索；router 也须支持图片，描述可能外发给这些阶段的供应商，不进入长期记忆。旧配置该开关默认关闭；只有未显式设置的图片 router 预算采用 1024 输出 Token / 20 秒。首版不调用 SnowLuma 取图/落盘接口，不读取 SnowLuma 本地缓存。图片失败时明确提示，普通文本继续按原授权流程回复。详见[当前消息识图](current-message-vision.md)。
 
 准备显式启用时，仍须分别授权真实模型、embedding/rerank及QQ发送，填写实际允许列表/模型，并先做下述重复回复检查。只读探测授权不能替代这些确认。
 
@@ -33,7 +34,7 @@
 
 状态只暴露计数和固定错误码，不输出token/正文。内部getStatus、retryRetain、forgetBySource、forgetByAuthor及getForgetStatus供受信管理代码使用，不是QQ命令或模型Tool。
 
-- unknown发送不重发、不冒称成功；仅确认送达分段形成experience。断线没有重放保证。
+- unknown发送不重发、不冒称成功；仅确认送达的普通文本回复分段形成experience。图片回复不进入experience或后续近期回复上下文；发送完成/失败确认或重启恢复时清理本地outbox正文，但这不是物理擦除旧SQLite页面/备份的保证。断线没有重放保证。
 - 任务重试保持原五路快照、checkpoint及累计成本；清理/向量修复是独立维护历史。
 - 遗忘先持久ledger阻断，再清理本地与owned知识文档；purging/unknown不是purged。修复在途/迟到写也参与阻断，不能手改状态强制清除。
 - owner-held、存储提交不确定或回滚检查失败：保持隔离，保全现场；不删除owner文件、不用第二进程抢跑、不把重启当已完成修复。

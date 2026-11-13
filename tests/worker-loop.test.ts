@@ -268,6 +268,8 @@ test('DispatchDeferred happens BEFORE durable task cost, preserving budget/histo
   } }); await f.admit();
   const quota = new ProviderQuota({ readLimits: () => f.current.config.budgets, now: () => f.now });
   const retryAt = f.now + 60_000; quota.reserve('retain', 'mock', 100, 'retain', f.abort.signal);
+  const reports: [string, string][] = [];
+  options.reportError = (component, code) => { reports.push([component, code]); };
   let charged = 0;
   const retain = { run: async (lease: TaskLease) => {
     await queue.checkpoint(lease, 'raw_active', { memoryIds: ['existing-raw'] });
@@ -283,6 +285,7 @@ test('DispatchDeferred happens BEFORE durable task cost, preserving budget/histo
   const attempts = task.attemptCount; await scheduler.tick();
   assert.equal(Object.values(f.repository.read().tasks)[0]!.attemptCount, attempts);
   assert.equal(scheduler.timers.size, 1); assert.ok(scheduler.delays.every(delay => delay >= 250));
+  assert.deepEqual(reports, [], 'DispatchDeferred is normal waiting, not an error report');
   await scheduler.tick(retryAt - f.now);
   task = Object.values(f.repository.read().tasks)[0]!;
   assert.equal(task.state, 'done'); assert.equal(task.retryCount, 0); assert.equal(task.calls, 1);
@@ -291,6 +294,8 @@ test('DispatchDeferred happens BEFORE durable task cost, preserving budget/histo
 
 test('fixed task failures use queue.fail and sanitize unknown exceptions without leaking bodies', async () => {
   const { f, queue, scheduler, options, derived, online } = await fixture(); await f.admit({ message_id: '1' }); await f.admit({ message_id: '2' });
+  const reports: [string, string][] = [];
+  options.reportError = (component, code) => { reports.push([component, code]); throw new Error('broken diagnostic sink'); };
   let runs = 0;
   const retain = { run: async (_lease: TaskLease) => { if (++runs === 1) throw new StageError('retain', 'invalid-structured-output');
     throw new Error('SECRET prompt and Authorization Bearer credential'); } };
@@ -299,6 +304,8 @@ test('fixed task failures use queue.fail and sanitize unknown exceptions without
   const tasks = Object.values(f.repository.read().tasks);
   assert.ok(tasks.every(task => task.state === 'retry' && task.retryCount === 1));
   assert.deepEqual(tasks.flatMap(task => task.failureCodes).sort(), ['retain:invalid-structured-output', 'worker-failed'].sort());
+  assert.deepEqual(reports, [['worker', 'retain:invalid-structured-output'], ['worker', 'worker-failed']]);
+  assert.deepEqual([...loop.getStatus().errorCodes].sort(), ['retain:invalid-structured-output', 'worker-failed'].sort());
   assert.equal(JSON.stringify(loop.getStatus()).includes('SECRET'), false); await loop.stop();
 });
 
