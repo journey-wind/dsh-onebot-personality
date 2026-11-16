@@ -7,7 +7,7 @@ import type { Provenance } from '../storage/model.js';
 export type PublicKnowledgeService = Pick<KnowledgeService,
   'whenReady' | 'listBases' | 'createBase' | 'getConfigFor' | 'listDocuments' |
   'addTextDocument' | 'getDocument' | 'readDocumentText' | 'deleteDocument'> &
-  Partial<Pick<KnowledgeService, 'reindexDocument'>>;
+  Partial<Pick<KnowledgeService, 'reindexDocument' | 'search'>>;
 export const KNOWLEDGE_NAMESPACE = 'dsh-onebot-personality/v1';
 const HEADER_PREFIX = 'DSH_ONEBOT_MEMORY_V1 ';
 const TITLE_PREFIX = 'dsh-onebot-memory/v1:';

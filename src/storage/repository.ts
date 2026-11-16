@@ -195,7 +195,7 @@ function recoverTransient(state: ControlState, ownerId: string, now: number): vo
   }
   for (const segment of Object.values(state.segments)) {
     // No online replay after restart. Never preserve image-derived output as durable experience/history.
-    if (state.replies[segment.replyId]?.imageInput) delete segment.text;
+    if (state.replies[segment.replyId]?.imageInput || state.replies[segment.replyId]?.mergedImageInput) delete segment.text;
     if (segment.state === 'sending') {
       segment.state = 'unknown';
       segment.errorCode = 'restart-after-possible-submit';
@@ -262,7 +262,8 @@ function assertGuardedChanges(before: ControlState, draft: ControlState, guard: 
   }
   for (const [taskId, task] of Object.entries(draft.tasks)) {
     const old = before.tasks[taskId];
-    if (task.kind === 'experience' && task.segmentId && draft.replies[draft.segments[task.segmentId]?.replyId ?? '']?.imageInput) {
+    if (task.kind === 'experience' && task.segmentId && (draft.replies[draft.segments[task.segmentId]?.replyId ?? '']?.imageInput
+      || draft.replies[draft.segments[task.segmentId]?.replyId ?? '']?.mergedImageInput)) {
       throw new StorageError('image-reply-experience-forbidden');
     }
     if (old && (task.kind !== old.kind || task.bankKey !== old.bankKey || task.snapshotId !== old.snapshotId
@@ -325,6 +326,10 @@ function assertGuardedChanges(before: ControlState, draft: ControlState, guard: 
   for (const [replyId, reply] of Object.entries(draft.replies)) {
     const old = before.replies[replyId];
     if (old && reply.imageInput !== old.imageInput) throw new StorageError('reply-image-input-is-immutable');
+    if (old?.mergedInto && reply.mergedInto !== old.mergedInto) throw new StorageError('reply-merge-is-immutable');
+    if (old?.inputMessageKeys && fingerprint(reply.inputMessageKeys) !== fingerprint(old.inputMessageKeys)) throw new StorageError('reply-inputs-are-immutable');
+    if (old?.mergedImageInput && !reply.mergedImageInput) throw new StorageError('reply-image-input-is-immutable');
+    if (reply.inputMessageKeys && !old?.inputMessageKeys) check(reply.provenance);
     if (!old || fingerprint(old.provenance) !== fingerprint(reply.provenance) || (reply.outputHash !== undefined && reply.outputHash !== old.outputHash)) check(reply.provenance);
   }
   for (const [segmentId, segment] of Object.entries(draft.segments)) {
@@ -362,6 +367,22 @@ export function validateControlInvariants(state: ControlState): void {
   for (const [replyId, reply] of Object.entries(state.replies)) {
     if (reply.replyId !== replyId || !state.messages[reply.messageKey] || !state.snapshots[reply.snapshotId]
       || !state.banks[reply.bankKey]) throw new StorageError('reply-reference-invalid');
+    if (reply.inputMessageKeys) {
+      const seed = state.messages[reply.messageKey]!;
+      if (new Set(reply.inputMessageKeys).size !== reply.inputMessageKeys.length || reply.inputMessageKeys[0] !== reply.messageKey
+        || reply.inputMessageKeys.some(key => {
+          const message = state.messages[key];
+          return !message || message.botId !== seed.botId || message.personalityId !== seed.personalityId
+            || message.conversationType !== seed.conversationType || message.conversationId !== seed.conversationId
+            || !reply.provenance.messageKeys.includes(key);
+        })) throw new StorageError('reply-inputs-invalid');
+    }
+    if (reply.mergedInto) {
+      const main = state.replies[reply.mergedInto];
+      if (!main || main.mergedInto || main.replyId === replyId || !main.inputMessageKeys?.includes(reply.messageKey)) {
+        throw new StorageError('reply-merge-reference-invalid');
+      }
+    }
   }
   for (const [segmentId, segment] of Object.entries(state.segments)) {
     if (segment.segmentId !== segmentId || !state.replies[segment.replyId]) throw new StorageError('segment-reference-invalid');

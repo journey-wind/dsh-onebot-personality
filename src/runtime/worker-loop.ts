@@ -30,6 +30,7 @@ export interface WorkerLoopOptions {
    * Never close shared Host LLM/knowledge services, repository handles or owner here.
    */
   stopOwnedWork: () => void;
+  cleanupTopics?: () => Promise<void>;
   tickMs?: number;
   leaseMs?: number;
   heartbeatMs?: number;
@@ -85,6 +86,7 @@ export class WorkerLoop {
   private readonly errors: string[] = [];
   private readonly due: Auxiliary = { operation: undefined, nextAt: 0, failures: 0 };
   private readonly maintenanceState: Auxiliary = { operation: undefined, nextAt: 0, failures: 0 };
+  private readonly topicCleanup: Auxiliary = { operation: undefined, nextAt: 0, failures: 0 };
   private readonly tickMs: number;
   private readonly leaseMs: number;
   private readonly heartbeatMs: number;
@@ -157,7 +159,7 @@ export class WorkerLoop {
   }
   private pumpOnline(concurrency: number): void {
     const state = this.repository.read();
-    const pending = Object.values(state.replies).filter(reply => reply.state === 'pending')
+    const pending = Object.values(state.replies).filter(reply => reply.state === 'pending' && !reply.mergedInto)
       .sort((a, b) => {
         const left = state.messages[a.messageKey]; const right = state.messages[b.messageKey];
         if (!left || !right) throw new RuntimeError('online-message-missing');
@@ -180,7 +182,7 @@ export class WorkerLoop {
   }
   private onlineCongested(): boolean {
     // Active generation AND its outbox are online pressure, even after pending becomes generating.
-    return this.onlineActive.size > 0 || Object.values(this.repository.read().replies).some(reply => reply.state === 'pending');
+    return this.onlineActive.size > 0 || Object.values(this.repository.read().replies).some(reply => reply.state === 'pending' && !reply.mergedInto);
   }
   private valid(lease: TaskLease): boolean {
     if (!this.live() || !this.taskQueue.isLive(lease)) return false;
@@ -282,6 +284,8 @@ export class WorkerLoop {
       throw new RuntimeError('invalid-worker-configuration');
     }
     this.pumpOnline(config.budgets.onlineConcurrency);
+    if (this.options.cleanupTopics) this.launchAuxiliary(this.topicCleanup, this.options.cleanupTopics,
+      config.memory.retryInitialMs, config.memory.retryMaxMs);
     // Auxiliary lanes are single-flight, bounded and independently retried, with NO retain LLM quota charge.
     this.launchAuxiliary(this.due, () => this.derived.enqueueDue(config.memory.cleanupBatch), config.memory.retryInitialMs, config.memory.retryMaxMs);
     if (this.maintenance) this.launchAuxiliary(this.maintenanceState, () => this.maintenance!.tick(config.memory.cleanupBatch),

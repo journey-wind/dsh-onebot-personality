@@ -286,11 +286,19 @@ async function generatorFixture(finalText = 'Final result.', fixture: GeneratorO
     restrict: (filter: { allow: readonly string[] }) => {
       failSetup('agent-tools');
       for (const name of filter.allow) assert.ok(registeredTools.has(name), `Unknown global tool: ${name}`);
-      operations.push('tools-restrict'); allowedTools = filter.allow; return () => {};
+      operations.push('tools-restrict'); allowedTools = filter.allow;
+      return () => { operations.push('tools-unrestrict'); };
     },
-    guard: (guard: Parameters<Context['tools']['guard']>[0]) => { toolGuards.push(guard); return () => {}; },
+    guard: (guard: Parameters<Context['tools']['guard']>[0]) => {
+      toolGuards.push(guard);
+      return () => { const index = toolGuards.indexOf(guard); if (index >= 0) toolGuards.splice(index, 1); };
+    },
   });
-  provide('systemPrompt', { section: () => { failSetup('agent-prompt'); return () => {}; } });
+  const prompts: string[] = [];
+  provide('systemPrompt', { section: (section: { text: string }) => {
+    failSetup('agent-prompt'); prompts.push(section.text);
+    return () => { prompts.splice(prompts.indexOf(section.text), 1); };
+  } });
   provide('workspaceRegistry', { create: async (path: string) => ({ path, attachSession: async () => { failSetup('workspace-attach'); } }) });
   providePersistence(ctx, async (id, access) => {
     failSetup('history-read');
@@ -301,6 +309,8 @@ async function generatorFixture(finalText = 'Final result.', fixture: GeneratorO
     }), async () => { operations.push('read-close'); });
   });
   const live = new Map<string, Agent>();
+  const handles = new Map<string, AgentHandle>();
+  const lifecycleSignals: (AbortSignal | undefined)[] = [];
   provide('sessions', {
     get: (id: string) => live.get(id)?.session,
     flush: async (session: Session) => {
@@ -332,22 +342,53 @@ async function generatorFixture(finalText = 'Final result.', fixture: GeneratorO
     });
     let pending: Promise<void> = Promise.resolve();
     const emit = (event: SessionEvent) => { ctx.emit('session/event', session, event); };
-    const turnNumber = (previous?.events.filter(event => event.type === 'turn/start').length ?? 0) + 1;
+    let turnNumber = previous?.events.filter(event => event.type === 'turn/start').length ?? 0;
     const agentOptions = options.agentOptions ?? {};
-    const guardStart = toolGuards.length;
+    let phase: 'idle' | 'maintenance' | 'running' = 'idle';
+    let queuedPrompt: UserMessage | undefined;
+    let selection = { provider: agentOptions.provider ?? 'mock', model: agentOptions.model ?? 'reply',
+      ...(agentOptions.reasoningEffort === undefined ? {} : { reasoningEffort: agentOptions.reasoningEffort }) };
+    const start = (prompt: UserMessage) => {
+      phase = 'running'; turnNumber++;
+      pending = drive(prompt).catch(error => {
+        driverErrors.push(error);
+        emit(session.append('turn/end', { turn: turnNumber, reason: {
+          kind: 'error', error: { message: String(error), code: 'UNKNOWN' },
+        } }));
+      }).finally(() => { phase = 'idle'; });
+    };
     const agent = {
-      id, session, ctx, options: agentOptions, status: 'idle', inbox: { nextTurn: [], nextStep: [] },
+      id, session, ctx, options: agentOptions, inbox: { nextTurn: [], nextStep: [] },
+      get status() { return phase === 'running' ? 'running' : 'idle'; },
+      model: {
+        current: () => selection,
+        select: (next: typeof selection) => {
+          selection = next;
+          // Installed rc.3 declarations predate the current Host's model-selection event.
+          (session.append as unknown as (type: 'model/selection', data: typeof selection) => unknown)('model/selection', next);
+        },
+      },
       cancel: () => { cancelCount++; },
-      whenIdle: () => pending,
+      whenIdle: async () => {
+        let observed: Promise<void>;
+        do { await (observed = pending); } while (observed !== pending);
+      },
+      runMaintenance: (task: (signal: AbortSignal) => Promise<void>) => {
+        if (phase !== 'idle') throw new Error(`agent "${id}" already has active work`);
+        phase = 'maintenance';
+        const done = deferred<void>(); pending = done.promise;
+        return (async () => {
+          try { await task(signal()); }
+          finally {
+            phase = 'idle';
+            if (queuedPrompt) { const prompt = queuedPrompt; queuedPrompt = undefined; start(prompt); }
+            done.resolve();
+          }
+        })();
+      },
       followup: (prompt: UserMessage) => {
-        // The real Agent records turn errors and converges to idle. Its disposer
-        // does not rethrow a previously recorded model or guard error.
-        pending = drive(prompt).catch(error => {
-          driverErrors.push(error);
-          emit(session.append('turn/end', { turn: turnNumber, reason: {
-            kind: 'error', error: { message: String(error), code: 'UNKNOWN' },
-          } }));
-        });
+        if (phase === 'maintenance') queuedPrompt = prompt;
+        else start(prompt);
       },
     } as unknown as Agent;
     const success = (): ToolExecutionResult => ({ isError: false, value: 'done', content: [{ type: 'text', text: 'done' }] });
@@ -366,7 +407,7 @@ async function generatorFixture(finalText = 'Final result.', fixture: GeneratorO
         isError: true, error: { message: decision.kind === 'deny' ? decision.reason : decision.kind },
         content: [{ type: 'text', text: 'Host tool policy refused' }],
       };
-      for (const guard of toolGuards.slice(guardStart)) {
+      for (const guard of toolGuards) {
         const reason = guard(exec);
         if (reason) return { isError: true, error: { message: reason }, content: [{ type: 'text', text: reason }] };
       }
@@ -395,9 +436,10 @@ async function generatorFixture(finalText = 'Final result.', fixture: GeneratorO
           : [{ type: 'text', text: finalText }];
         const chunks: StreamChunk[] = blocks.map((block, index) => ({ type: 'block-end', index, block }));
         chunks.push({ type: 'finish', reason: { kind: step === 1 ? 'tool-calls' : 'stop' } });
+        const config = await ctx.waterfall('agent/request', { agent, turn: turnNumber, step, signal: signal() },
+          async () => ({ ...selection, maxTokens: agentOptions.maxTokens ?? 1536 }));
         const request: GenerateOptions = {
-          provider: 'mock', model: 'reply', maxTokens: agentOptions.maxTokens ?? 1536,
-          ...agentOptions.reasoningEffort === undefined ? {} : { reasoningEffort: agentOptions.reasoningEffort },
+          ...config,
           sessionId: id, messages: [{ role: 'user', content: [{ type: 'text', text: 'request' }] }],
           tools: [{ name: 'lookup', description: 'Mock lookup', parameters: { type: 'object', properties: {} } }],
           ...fixture.replyRequest,
@@ -442,12 +484,16 @@ async function generatorFixture(finalText = 'Final result.', fixture: GeneratorO
     if (fixture.opening) await fixture.opening.promise;
     const commit = await options.setup?.(ctx, agent); commit?.commit();
     live.set(id, agent);
-    return { agent, dispose: async () => {
-      operations.push('dispose'); await pending;
+    let disposed = false;
+    const handle = { agent, dispose: async () => {
+      if (disposed) return;
+      disposed = true; operations.push('dispose'); await agent.whenIdle();
       stored.set(id, { header: session.header, events: [...session.snapshotEvents()] });
-      live.delete(id);
-      toolGuards.splice(guardStart);
+      if (live.get(id) === agent) live.delete(id);
     } };
+    handles.set(id, handle); lifecycleSignals.push(options.signal);
+    return handle;
+
   }
   provide('agents', {
     get: (id: string) => live.get(id),
@@ -455,16 +501,21 @@ async function generatorFixture(finalText = 'Final result.', fixture: GeneratorO
     resume: async (options: ResumeAgentOptions) => { resumeCount++; failSetup('agent-resume'); return make(options); },
   });
   const generate: GenerateDshReply = installDshReplyHost(ctx).bind(ctx);
-  const run = () => {
+  const makeContext = (overrides: Partial<CallContext> = {}) => {
     const context = callContext(root, fixture);
     Object.assign(context, fixture.diagnostics);
     context.signal = taskAbort.signal;
     context.authorize = async () => { if (!authorized) throw new Error('test authorization revoked'); };
     context.validateLive = () => authorized;
     if (fixture.maxCalls !== undefined) context.budget = new CallBudget(Date.now() + 30_000, fixture.maxCalls, 10_000_000);
+    return Object.assign(context, overrides);
+  };
+  const conversation = { botId: '100', personalityId: 'assistant-main', conversationType: 'private' as const, conversationId: '200' };
+  const run = (overrides: Partial<CallContext> = {}, system = 'Test persona') => {
+    const context = makeContext(overrides);
     return generate({
     conversation: { botId: '100', personalityId: 'assistant-main', conversationType: 'private', conversationId: '200' },
-    system: 'Test persona', payload: { text: 'Find the answer' }, context,
+    system, payload: { text: 'Find the answer' }, context,
     prepareSession: async () => {
       failSetup('checkpoint-prepare');
       return {
@@ -477,6 +528,10 @@ async function generatorFixture(finalText = 'Final result.', fixture: GeneratorO
   };
   return {
     ctx, run, operations, stored, flushCounts, driverErrors, taskAbort, openingStarted: openingStarted.promise,
+    generate, conversation, makeContext, live, prompts, lifecycleSignals,
+    waitForIdle: (overrides: Partial<CallContext> = {}) => generate.waitForIdle!(conversation, makeContext(overrides)),
+    detach: async () => { for (const handle of handles.values()) await handle.dispose(); },
+    guardCount: () => toolGuards.length,
     revoke: () => { authorized = false; },
     setPreviousEventCount: (count: number | undefined) => { completed = count; },
     allowedTools: () => allowedTools,
@@ -495,7 +550,7 @@ for (const step of ['checkpoint-prepare', 'history-read', 'intent-record', 'agen
     };
     const f = await generatorFixture('Final result.', options);
     t.after(f.cleanup);
-    if (step === 'agent-resume') { await f.run(); rows.length = 0; }
+    if (step === 'agent-resume') { await f.run(); await f.detach(); rows.length = 0; }
     const before = f.counts().dispatchCount;
     options.setupFailure = { step, error };
     await assert.rejects(f.run(), candidate => candidate === error);
@@ -530,22 +585,27 @@ test('DSH stream captures original provider diagnostics with reply context befor
   assert.ok(!nonStackFields.includes('Find the answer'));
 });
 
-test('installed reply host binds through Cordis services and allows create/resume with two tool steps', async t => {
+test('installed reply host looks up and reuses the same Agent for consecutive turns', async t => {
   const f = await generatorFixture(); t.after(f.cleanup);
   assert.equal(await f.run(), 'Final result.');
   assert.equal(await f.run(), 'Final result.');
   assert.deepEqual({ ...f.counts(), completed: undefined }, {
-    createCount: 1, resumeCount: 1, dispatchCount: 4, completed: undefined,
+    createCount: 1, resumeCount: 0, dispatchCount: 4, completed: undefined,
   });
   assert.ok(f.counts().completed! > 0);
   assert.equal(f.operations.filter(operation => operation === 'checkpoint').length, 2);
-  assert.equal(f.operations.filter(operation => operation === 'dispose').length, 2);
+  assert.equal(f.operations.filter(operation => operation === 'dispose').length, 0);
+  assert.equal(f.live.size, 1);
+  assert.equal(f.guardCount(), 0);
+  assert.deepEqual(f.prompts, []);
+  assert.equal(f.operations.filter(operation => operation === 'tools-unrestrict').length, 2);
 });
 
 for (const count of [undefined, 0, 1_000_000]) {
   test(`resume treats previous event count ${count} as diagnostic only`, async t => {
     const f = await generatorFixture(); t.after(f.cleanup);
     assert.equal(await f.run(), 'Final result.');
+    await f.detach();
     const row = [...f.stored.values()][0]!;
     const metadata = Session.create(row.header.id, row.events, row.header);
     metadata.append('request/context', { provider: 'mock', model: 'reply', contextWindow: 1_000_000 });
@@ -600,9 +660,8 @@ test('reply requests without purpose still enforce the exact reply route', async
   assert.equal(f.counts().dispatchCount, 0);
 });
 
-// The old compaction-rejection expectation is obsolete: all requests with a
-// purpose are Host-owned auxiliary requests and bypass the plugin reply guard.
-for (const purpose of ['compaction', 'session-title'] as const) {
+// Only Host-owned title generation bypasses the reply route guard.
+for (const purpose of ['session-title'] as const) {
   test(`requests with purpose ${JSON.stringify(purpose)} bypass the reply route guard`, async t => {
     const f = await generatorFixture('Final result.', {
       replyRequest: { model: 'outside-snapshot', purpose },
@@ -630,7 +689,7 @@ test('generator records durable checkpoint before rejecting invalid final output
   assert.ok(f.counts().completed! > 0, 'invalid output must not leave a missing durable checkpoint');
   assert.ok(f.operations.indexOf('flush') < f.operations.indexOf('checkpoint'));
   await assert.rejects(f.run());
-  assert.equal(f.counts().resumeCount, 1, 'next turn must resume rather than fail history verification');
+  assert.equal(f.counts().resumeCount, 0, 'next turn reuses the same Agent without replaying input');
   assert.equal(f.operations.filter(operation => operation === 'checkpoint').length, 2);
 });
 
@@ -669,7 +728,7 @@ test('personality allowlist applies to direct and PTC inner tools, allowing only
   assert.equal(f.toolCounts().bodyCount, 3, 'allowed inner tool, root transport, and normal lookup only');
 });
 
-test('explicit preset is mounted before tool restriction on both creation and resume', async t => {
+test('explicit preset is mounted once and per-turn restrictions are refreshed on reuse', async t => {
   const names = ['read', 'write', 'edit', 'pwsh', 'glob', 'grep', 'job_list', 'job_output', 'job_kill'];
   const f = await generatorFixture('Final result.', { agentPreset: 'standard', allowedTools: names,
     toolProbe: async ({ execute }) => {
@@ -683,27 +742,23 @@ test('explicit preset is mounted before tool restriction on both creation and re
   assert.equal(await f.run(), 'Final result.');
   assert.deepEqual(f.allowedTools(), names);
   assert.equal(f.counts().createCount, 1);
-  assert.equal(f.counts().resumeCount, 1);
+  assert.equal(f.counts().resumeCount, 0);
   assert.deepEqual(f.operations.filter(op => op.startsWith('preset-') || op === 'tools-restrict'), [
     'preset-resolve:standard', 'preset-mount:standard', 'tools-restrict',
-    'preset-resolve:standard', 'preset-mount:standard', 'tools-restrict',
+    'tools-restrict',
   ]);
 });
 
-test('existing preset-free reply history records an explicit preset once when enabled', async t => {
+test('an existing idle Agent retains its preset even when configured preset changes', async t => {
   const options: GeneratorOptions = {};
-  const f = await generatorFixture('Final result.', options);
-  t.after(f.cleanup);
+  const f = await generatorFixture('Final result.', options); t.after(f.cleanup);
   await f.run();
-  options.agentPreset = 'standard';
-  options.allowedTools = ['read', 'pwsh'];
-  await f.run();
-  await f.run();
-  const row = [...f.stored.values()][0]!;
-  assert.equal(row.header.agentPreset, undefined, 'the original creation header is not rewritten');
-  const selections = row.events.filter(event => event.type === 'agent-preset/selected');
-  assert.equal(selections.length, 1);
-  assert.deepEqual(selections[0]!.data, { agentPreset: 'standard' });
+  const original = [...f.live.values()][0]!;
+  options.agentPreset = 'not-installed'; options.presetService = 'resolve-failure';
+  assert.equal(await f.run(), 'Final result.');
+  assert.equal([...f.live.values()][0], original);
+  assert.equal(f.operations.some(op => op.startsWith('preset-')), false);
+  assert.equal(original.session.snapshotEvents().some(event => event.type === 'agent-preset/selected'), false);
 });
 
 for (const presetService of ['missing', 'resolve-failure', 'mount-failure'] as const) {
@@ -759,7 +814,7 @@ test('tools/execute rechecks authorization after pre-execute and before invoking
   assert.equal(f.toolCounts().bodyCount, 0);
 });
 
-test('tool body receives caller cancellation, restores the original signal, and is drained before dispose', async t => {
+test('tool body receives caller cancellation and restores the original signal', async t => {
   const f = await generatorFixture('Final result.', { toolProbe: async ({ execute }) => {
     const caller = new AbortController();
     let captured: ToolDispatchExecution | undefined;
@@ -780,7 +835,7 @@ test('tool body receives caller cancellation, restores the original signal, and 
   assert.equal(f.toolCounts().bodyCount, 2);
 });
 
-test('task cancellation reaches an in-flight tool, whose body drains before Agent disposal finishes', async t => {
+test('task cancellation drains the in-flight tool before releasing the turn', async t => {
   const entered = deferred<void>(); const release = deferred<void>();
   let bodySignal: AbortSignal | undefined;
   const f = await generatorFixture('Final result.', { toolProbe: async ({ execute }) => {
@@ -813,20 +868,83 @@ for (const [name, options, expected] of [
     assert.equal(f.counts().dispatchCount, 1);
     assert.equal(f.driverErrors.length, 1, 'driver records the guard error and converges to idle');
     assert.ok(f.counts().completed! > 0, 'the stopped but settled turn must still get a durable boundary');
-    assert.equal(f.operations.filter(operation => operation === 'dispose').length, 1);
+    assert.equal(f.operations.filter(operation => operation === 'dispose').length, 0);
   });
 }
 
-test('reservation rejects another call while Agent creation is still opening', async t => {
+test('same-session calls wait through Agent creation instead of failing busy', async t => {
   const opening = deferred<void>();
   const f = await generatorFixture('Final result.', { opening }); t.after(f.cleanup);
-  const first = f.run();
-  // Observe the actual creation boundary, without polling or timing assumptions.
-  await f.openingStarted;
+  const first = f.run(); await f.openingStarted;
+  const second = f.run();
   assert.equal(f.counts().createCount, 1);
-  await assert.rejects(f.run(), /dsh-session-busy/);
-  opening.resolve(); assert.equal(await first, 'Final result.');
+  opening.resolve();
+  assert.deepEqual(await Promise.all([first, second]), ['Final result.', 'Final result.']);
   assert.equal(f.counts().createCount, 1);
+  assert.equal(f.counts().resumeCount, 0);
+  const events = [...f.live.values()][0]!.session.snapshotEvents();
+  assert.deepEqual(events.filter(event => event.type === 'turn/start').map(event => event.data.turn), [1, 2]);
+});
+
+test('waitForIdle prepares one Agent without intent or prompt, and later calls find it in DSH', async t => {
+  const f = await generatorFixture(); t.after(f.cleanup);
+  await f.waitForIdle();
+  const original = [...f.live.values()][0]!;
+  assert.equal(f.counts().createCount, 1);
+  assert.equal(f.counts().dispatchCount, 0);
+  assert.equal(f.operations.includes('intent'), false);
+  assert.deepEqual(f.prompts, []);
+  assert.equal(f.guardCount(), 0);
+  assert.equal(await f.run(), 'Final result.');
+  assert.equal([...f.live.values()][0], original);
+  assert.equal(f.counts().createCount, 1);
+});
+
+test('waiting for an existing busy Agent is cancellable without cancelling its owner', async t => {
+  const f = await generatorFixture(); t.after(f.cleanup);
+  await f.waitForIdle();
+  const original = [...f.live.values()][0]!;
+  const entered = deferred<void>(); const release = deferred<void>();
+  const busy = { ...original, status: 'running', whenIdle: () => { entered.resolve(); return release.promise; } } as Agent;
+  f.live.set(original.id, busy);
+  const abort = new AbortController();
+  const waiting = f.waitForIdle({ signal: abort.signal });
+  const rejected = assert.rejects(waiting, /wait stopped/);
+  await entered.promise;
+  assert.equal(f.operations.includes('intent'), false);
+  abort.abort(new Error('wait stopped')); await rejected;
+  assert.equal(f.toolCounts().cancelCount, 0);
+  f.live.set(original.id, original); release.resolve();
+  assert.equal(await f.run(), 'Final result.');
+});
+
+test('generation waits for the DSH Agent and rechecks identity after it becomes idle', async t => {
+  const f = await generatorFixture(); t.after(f.cleanup);
+  await f.waitForIdle();
+  const original = [...f.live.values()][0]!;
+  const entered = deferred<void>(); const release = deferred<void>();
+  const busy = { ...original, status: 'running', whenIdle: () => { entered.resolve(); return release.promise; } } as Agent;
+  f.live.set(original.id, busy);
+  const running = f.run(); await entered.promise;
+  assert.equal(f.counts().dispatchCount, 0);
+  assert.equal(f.operations.includes('intent'), false);
+  f.live.set(original.id, original); release.resolve();
+  assert.equal(await running, 'Final result.');
+  assert.equal(f.counts().createCount, 1);
+});
+
+test('finished-turn cancellation cannot poison the next turn and owned Agents dispose only on owner stop', async t => {
+  const f = await generatorFixture(); t.after(f.cleanup);
+  const first = new AbortController();
+  assert.equal(await f.run({ signal: first.signal }, 'First prompt'), 'Final result.');
+  first.abort(new Error('old turn stopped'));
+  assert.equal(f.lifecycleSignals[0]?.aborted, false, 'Agent lifecycle does not capture the per-turn signal');
+  assert.equal(await f.run({}, 'Second prompt'), 'Final result.');
+  assert.equal(f.guardCount(), 0); assert.deepEqual(f.prompts, []);
+  assert.equal(f.operations.includes('dispose'), false);
+  await f.ctx.fiber.dispose();
+  assert.equal(f.operations.filter(op => op === 'dispose').length, 1);
+  assert.equal(f.live.size, 0);
 });
 
 for (const flush of ['false', 'throw'] as const) {
@@ -835,6 +953,6 @@ for (const flush of ['false', 'throw'] as const) {
     await assert.rejects(f.run(), flush === 'false' ? /dsh-flush-unverified/ : /test flush failed/);
     assert.equal(f.counts().completed, undefined);
     assert.equal(f.operations.includes('checkpoint'), false);
-    assert.equal(f.operations.filter(operation => operation === 'dispose').length, 1);
+    assert.equal(f.operations.filter(operation => operation === 'dispose').length, 0);
   });
 }

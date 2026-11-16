@@ -275,7 +275,7 @@ export class Outbox {
         // Keep contradiction evidence if present. No secret/provider-derived exception strings.
         segment.errorCode ??= 'experience-authorization-invalid';
       }
-      if (contentAuthorized && !liveReply.imageInput && outcome.state === 'succeeded' && segment.state === 'succeeded'
+      if (contentAuthorized && !liveReply.imageInput && !liveReply.mergedImageInput && outcome.state === 'succeeded' && segment.state === 'succeeded'
         && segment.qqMessageId === outcome.messageId && segment.text !== undefined
         && textHash(segment.text) === segment.bodyHash) {
         const snapshot = draft.snapshots[liveReply.snapshotId]!;
@@ -293,7 +293,7 @@ export class Outbox {
         segment.experienceTaskId = taskId;
       }
       // Image-derived replies are delivery-only, including late/duplicate confirmations.
-      if (liveReply.imageInput && segment.state !== 'sending') delete segment.text;
+      if ((liveReply.imageInput || liveReply.mergedImageInput) && segment.state !== 'sending') delete segment.text;
       if (late || !contentAuthorized || outcome.state !== 'succeeded') cancelRemaining(draft, segment.replyId, 'send-stopped-no-replay');
       summarize(draft, segment.replyId);
     };

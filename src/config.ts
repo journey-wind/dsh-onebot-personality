@@ -4,6 +4,9 @@ export const STAGES = ['router', 'recall', 'reflect', 'retain', 'reply'] as cons
 export type Stage = typeof STAGES[number];
 
 /** Fixed bounds for the ephemeral current-message candidate sidecar, not durable image storage. */
+/** Code-only policy: deliberately not part of PlainConfig or the Web settings form. */
+export const TOPIC_MERGE = Object.freeze({ enabled: true, similarityThreshold: 0.85 });
+
 export const VISION_CACHE_MAX_ENTRIES = 64;
 export const VISION_CACHE_MAX_CANDIDATE_BYTES = 1_048_576;
 export const STAGE_DEFAULTS: Record<Stage, { maxOutputTokens: number; timeoutMs: number }> = {

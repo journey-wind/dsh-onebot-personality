@@ -1,6 +1,11 @@
 import { Buffer } from 'node:buffer';
 import { z } from 'zod';
 import type { Stage } from '../config.js';
+import { selectReplyInputs } from './reply-inputs.js';
+import { MessageRouter } from './message-router.js';
+import type { MessageAnalysis } from './message-router.js';
+import type { PendingTopicIndex } from './topic-index.js';
+import type { ReplyImageLimits } from './reply-inputs.js';
 import { CallBudget, StageCaller, StageError, abortable, estimateTextTokens } from '../llm/calls.js';
 import type { CallContext } from '../llm/calls.js';
 import type { ConfigSnapshot } from '../llm/routes.js';
@@ -114,9 +119,12 @@ export interface OnlineOptions {
     assertLive?: () => void;
   };
   generateDshReply?: GenerateDshReply;
+  topicIndex?: Pick<PendingTopicIndex, 'select' | 'readTopics' | 'cleanup'>;
+  imageLimits?: ReplyImageLimits;
 }
 /** Fixed stage graph, not an Agent. No arbitrary API calls, hidden chat model, replay or background loop. */
 export class OnlinePipeline {
+  private readonly messageRouter: MessageRouter;
   private readonly active = new Set<string>();
   private readonly running = new Map<string, Promise<ReplyRecord>>();
   private readonly liveGuards = new Map<string, ContentGuard>();
@@ -125,7 +133,10 @@ export class OnlinePipeline {
   }>();
   constructor(private readonly repository: ControlRepository, private readonly policy: LivePolicy,
     private readonly recall: Pick<RecallEngine, 'retrieve'>, private readonly caller: Pick<StageCaller, 'text' | 'structured'> & Partial<Pick<StageCaller, 'supportsImages' | 'priceImages'>>,
-    private readonly outbox: Pick<Outbox, 'prepare' | 'send'>, private readonly options: OnlineOptions) { }
+    private readonly outbox: Pick<Outbox, 'prepare' | 'send'>, private readonly options: OnlineOptions) {
+    this.messageRouter = new MessageRouter(caller, options.vision);
+  }
+  clearMessageCache(): void { this.messageRouter.clear(); }
   private now(): number { return (this.options.now ?? Date.now)(); }
   private reply(replyId: string): ReplyRecord {
     const reply = this.repository.read().replies[replyId];
@@ -227,7 +238,7 @@ export class OnlinePipeline {
   private async execute(replyId: string): Promise<ReplyRecord> {
     if (this.active.has(replyId)) return this.reply(replyId);
     const initial = this.reply(replyId);
-    if (initial.state !== 'pending') return initial; // Never replay a generating/prepared/sent job.
+    if (initial.state !== 'pending' || initial.mergedInto) return initial; // Never replay a claimed or merged job.
     this.active.add(replyId);
     const controller = new AbortController();
     const cancel = () => controller.abort();
@@ -252,26 +263,108 @@ export class OnlinePipeline {
       if (!claimed) return this.reply(replyId);
       await this.authorized(replyId, signal);
       this.syncAuthorized(replyId, signal);
+      const preparationBudget = new CallBudget(initial.deadlineAt, snapshot.budgets.onlineMaxLlmCalls,
+        snapshot.budgets.onlineTokensPerMinute * Math.max(1, Math.ceil(snapshot.budgets.onlineDeadlineMs / 60_000)));
+      const preparationContext: CallContext = {
+        snapshot, budget: preparationBudget, signal, replyId, deadlineAt: initial.deadlineAt,
+        authorize: () => this.authorized(replyId, signal),
+        validateLive: () => { try { this.syncAuthorized(replyId, signal); return true; } catch { return false; } },
+        ...(this.options.beforeCall ? { beforeDispatch: (stage: Stage, tokens: number) => this.options.beforeCall!(snapshot, stage, tokens) } : {}),
+        ...(this.options.reportError ? { reportError: this.options.reportError } : {}),
+      };
+      const seedMessage = this.repository.read().messages[initial.messageKey]!;
+      if (snapshot.replyExecution.backend === 'dsh-session' && this.options.generateDshReply?.waitForIdle) {
+        step('session-wait-idle', 'reply');
+        await this.options.generateDshReply.waitForIdle(seedMessage, preparationContext);
+      }
+      let inputMessages = [seedMessage];
+      let topicMode: Mode | undefined;
+      let messageAnalyses: ReadonlyMap<string, MessageAnalysis> | undefined;
+      if (this.options.topicIndex) {
+        step('topic-selection', 'router');
+        const selected = await selectReplyInputs({ repository: this.repository, policy: this.policy,
+          index: this.options.topicIndex, analyse: (message, ctx, prior) => this.messageRouter.analyse(message, ctx, prior), leader: this.reply(replyId), snapshot,
+          context: preparationContext, now: () => this.now(),
+          ...(this.options.imageLimits ? { imageLimits: this.options.imageLimits } : {}),
+          report: error => this.diagnostic(replyId, error, 'router:topic-selection-failed') });
+        const provenance = unionClosure([this.reply(replyId).provenance, ...selected.guards.map(guard => guard.provenance)], this.catalog(this.reply(replyId))) as Provenance;
+        const guard = await this.policy.authorizeReply({ ...this.reply(replyId), provenance }, false);
+        await this.repository.transact({ ...guard, validateLive: () => !signal.aborted && guard.validateLive?.() === true
+          && selected.guards.slice(1).every(item => item.validateLive?.() === true) }, draft => {
+          const main = draft.replies[replyId]!;
+          if (main.state !== 'generating') throw new StageError('reply', 'authorization-invalid');
+          for (const item of selected.messages) {
+            if (item.key === main.messageKey) continue;
+            const follower = Object.values(draft.replies).find(reply => reply.messageKey === item.key);
+            if (!follower || follower.state !== 'pending' || follower.mergedInto || this.now() >= follower.deadlineAt) {
+              throw new StageError('reply', 'authorization-invalid');
+            }
+            follower.mergedInto = replyId;
+          }
+          main.provenance = structuredClone(guard.provenance);
+          main.inputMessageKeys = selected.messages.map(item => item.key);
+          if (selected.messages.some(item => Object.values(draft.replies).some(reply => reply.messageKey === item.key && reply.imageInput))) main.mergedImageInput = true;
+        });
+        inputMessages = [...selected.messages];
+        topicMode = selected.mode;
+        messageAnalyses = selected.analyses;
+        await this.authorized(replyId, signal);
+      }
+      const hasImageInput = initial.imageInput || this.reply(replyId).mergedImageInput === true;
       const state = this.repository.read(); const message = state.messages[initial.messageKey]!;
       if (message.text === undefined || message.sanitizedEventJson === undefined) throw new RuntimeError('current-message-unavailable');
       const current = {
         text: message.text, author: message.author, eventTimeMs: message.eventTimeMs,
-        conversationType: message.conversationType, normalizedEvent: JSON.parse(message.sanitizedEventJson) as unknown
+        conversationType: message.conversationType, normalizedEvent: JSON.parse(message.sanitizedEventJson) as unknown,
+        ...(inputMessages.length > 1 ? { messages: inputMessages.map(item => ({
+          messageKey: item.key, sequence: item.sequence, text: item.text, author: item.author,
+          eventTimeMs: item.eventTimeMs, normalizedEvent: JSON.parse(item.sanitizedEventJson!) as unknown,
+        })) } : {}),
       };
       diagnostic.sensitiveTexts.push(message.text, message.sanitizedEventJson, snapshot.personality.systemPrompt,
         snapshot.personality.background, snapshot.personality.style);
       let images: readonly ImageBlock[] = []; let imageStatus: readonly ImageReadStatus[] = []; let imageTokenReserve = 0;
+      const imageMessageKeys: string[] = [];
       let routerImageTokens = 0; let routerImageCapable = false; let imageRouting: ImageRoutingDecision | undefined;
       let classificationIncomplete = false;
       const visualContext = (factualOnly: boolean) => imageRouting ? {
         source: 'current-message-router-image-observation', inferred: true,
         trustedAsFact: false, images: factualOnly ? imageRouting.images.filter(item => item.kind === 'factual') : imageRouting.images
       } : undefined;
-      const currentData = (factualOnly = false) => ({ ...current, ...(imageRouting ? { visualObservations: visualContext(factualOnly) } : {}) });
-      if (initial.imageInput) {
-        const total = (current.normalizedEvent as { message: { type: string }[] }).message.filter(item => item.type === 'image').length;
+      const currentData = (factualOnly = false) => ({ ...current,
+        ...(imageMessageKeys.length ? { imageSources: imageMessageKeys.map((messageKey, index) => ({ index: index + 1, messageKey })) } : {}),
+        ...(imageRouting ? { visualObservations: visualContext(factualOnly) } : {}) });
+      if (messageAnalyses) {
+        const collectedImages: ImageBlock[] = [];
+        const collectedStatus: ImageReadStatus[] = [];
+        const observations: ImageRoutingDecision['images'][number][] = [];
+        for (const item of inputMessages) {
+          const analysis = messageAnalyses.get(item.key)!;
+          const offset = imageMessageKeys.length;
+          collectedImages.push(...analysis.nativeImages);
+          collectedStatus.push(...analysis.imageStatus.map(status => ({ ...status, index: status.index + offset })));
+          observations.push(...(analysis.images ?? []).map(observation => ({ ...observation, index: observation.index + offset })));
+          imageMessageKeys.push(...analysis.imageStatus.map(() => item.key));
+          classificationIncomplete ||= analysis.classificationIncomplete;
+        }
+        images = collectedImages; imageStatus = collectedStatus;
+        if (observations.length) imageRouting = { mode: topicMode ?? 'chat', images: observations };
+        if (images.length && this.caller.priceImages) imageTokenReserve = this.caller.priceImages('reply', snapshot, images);
+      } else if (hasImageInput) {
+        let total = 0;
+        const combinedCandidates: ImageCandidate[] = [];
+        for (const item of inputMessages) {
+          const count = (JSON.parse(item.sanitizedEventJson!) as { message: { type: string }[] }).message.filter(segment => segment.type === 'image').length;
+          const locators = count ? this.options.vision?.takeCandidates(item.key, item.bodyHash) : undefined;
+          for (let index = 1; index <= count; index++) {
+            const found = locators?.find(candidate => candidate.index === index);
+            combinedCandidates.push(found ? { ...found, index: total + index } : { index: total + index });
+            imageMessageKeys.push(item.key);
+          }
+          total += count;
+        }
         const unavailable = (reason: string): ImageReadStatus[] => Array.from({ length: total }, (_, i) => ({ index: i + 1, state: 'unavailable', code: reason }));
-        const candidates = this.options.vision?.takeCandidates(message.key, message.bodyHash);
+        const candidates = combinedCandidates.length ? combinedCandidates : undefined;
         imageStatus = unavailable('image-input-unavailable');
         let imagePhase: ImageFailurePhase = 'preflight';
         step('image-preflight', 'reply');
@@ -308,26 +401,29 @@ export class OnlinePipeline {
           imageStatus = unavailable(reason);
         }
       }
-      if (initial.imageInput) {
+      if (hasImageInput) {
         for (const issue of new Set(imageStatus.filter(item => item.state === 'unavailable').map(item => item.code))) {
           await this.error(replyId, new StageError('reply', `image:${issue}`));
         }
       }
       step('scope');
       const scope = await this.policy.captureScope(message.key);
-      const recent = this.policy.recentWindow(message.key, scope);
+      const inputKeys = new Set(inputMessages.map(item => item.key));
+      const recent = this.policy.recentWindow(message.key, scope).filter(item => !inputKeys.has(item.messageKey));
       diagnostic.sensitiveTexts.push(...recent.map(item => item.text));
       step('track');
       await this.track(replyId, recent.map(item => item.provenance), signal);
       const recentData = () => recent.map(item => ({ role: item.role, text: item.text, freshness: this.inputFreshness(item.provenance) }));
-      const system = replySystem(snapshot);
+      const system = replySystem(snapshot) + (inputMessages.length > 1
+        ? '\ncurrent.messages 是本轮按接收顺序合并的同主题原始消息，请综合回复一次，保留不同作者及问题的区别；current.text 仅为最早消息，不要忽略 messages 中的补充。imageSources 关联图片与原始消息。'
+        : '');
       // Reserve the longer freshness label: a background dirty commit may happen
       // after this reservation without being allowed to steal final reply capacity.
       const maxBudget = snapshot.budgets.onlineTokensPerMinute * Math.max(1, Math.ceil(snapshot.budgets.onlineDeadlineMs / 60_000));
       const reserve = () => estimateTextTokens(system) + estimateTextTokens(JSON.stringify({
         current,
         recent: recentData().map(item => ({ ...item, freshness: 'pending_refresh' })),
-        ...(initial.imageInput ? { imageStatus } : {}),
+        ...(hasImageInput ? { imageStatus } : {}),
         evidence: [], synthesis: null, memoryStatus: 'no-authorized-memory-evidence'
       }))
         + snapshot.budgets.evidenceMaxTokens + MAX_SYNTHESIS_BYTES + snapshot.routes.reply.maxOutputTokens + imageTokenReserve
@@ -338,6 +434,8 @@ export class OnlinePipeline {
         await this.error(replyId, new StageError('reply', 'image-token-budget'));
       }
       const budget = new CallBudget(initial.deadlineAt, snapshot.budgets.onlineMaxLlmCalls, maxBudget, true, reserve());
+      budget.calls = preparationBudget.calls;
+      budget.reservedTokens = preparationBudget.reservedTokens;
       const nonReplyDeadline = initial.deadlineAt - Math.min(snapshot.routes.reply.timeoutMs, Math.max(0, initial.deadlineAt - this.now()));
       const context = (stage: Stage): CallContext => ({
         snapshot, budget, signal, replyId,
@@ -362,21 +460,37 @@ export class OnlinePipeline {
         }
       };
       let decision: { mode: Mode };
-      if (images.length && snapshot.vision.classifyWithRouter) {
-        const availableImageIndices = imageStatus.filter(item => item.state === 'ready').map(item => item.index);
-        const classified = routerImageCapable ? await quality<ImageRoutingDecision | undefined>('router', 'router', () =>
-          this.caller.structured('router', IMAGE_ROUTER_SYSTEM, { current, recent: recentData(), imageStatus, availableImageIndices },
-            value => parseImageRouting(value, availableImageIndices),
-            { ...context('router'), images, imageTokenReserve: routerImageTokens }), () => undefined) : undefined;
+      if (messageAnalyses) {
+        decision = { mode: topicMode ?? 'recall' };
+      } else if (images.length && snapshot.vision.classifyWithRouter) {
+        const classified = routerImageCapable ? await quality<ImageRoutingDecision | undefined>('router', 'router', async () => {
+          const classifiedImages: ImageRoutingDecision['images'][number][] = [];
+          let mode: Mode = topicMode ?? 'chat';
+          const ready = imageStatus.filter(item => item.state === 'ready');
+          for (const item of inputMessages) {
+            const availableImageIndices = ready.filter(status => imageMessageKeys[status.index - 1] === item.key).map(status => status.index);
+            if (!availableImageIndices.length) continue;
+            const ownedImages = images.filter((_image, index) => availableImageIndices.includes(ready[index]!.index));
+            const result = await this.caller.structured('router', IMAGE_ROUTER_SYSTEM,
+              { current: { text: item.text }, imageStatus: imageStatus.filter(status => imageMessageKeys[status.index - 1] === item.key), availableImageIndices },
+              value => parseImageRouting(value, availableImageIndices),
+              { ...context('router'), images: ownedImages, imageTokenReserve: this.caller.priceImages?.('router', snapshot, ownedImages) ?? routerImageTokens });
+            classifiedImages.push(...result.images);
+            if (result.mode === 'reflect' || (result.mode === 'recall' && mode === 'chat')) mode = result.mode;
+          }
+          return { mode, images: classifiedImages };
+        }, () => undefined) : undefined;
         if (classified) {
           imageRouting = classified; decision = { mode: classified.mode };
         } else {
           // No fabricated image labels/descriptions and no hidden sixth route on classification failure.
-          classificationIncomplete = true; decision = { mode: 'chat' };
+          classificationIncomplete = true; decision = { mode: topicMode ?? 'chat' };
         }
+      } else if (topicMode) {
+        decision = { mode: topicMode };
       } else {
         decision = await quality<{ mode: Mode }>('router', 'router', () => this.caller.structured('router', ROUTER,
-          { current, recent: recentData() }, value => routerSchema.parse(value), context('router')), () => ({ mode: 'recall' as Mode }));
+          { current: { text: message.text } }, value => routerSchema.parse(value), context('router')), () => ({ mode: 'recall' as Mode }));
       }
       const factualDescriptions = imageRouting ? factualImageDescriptions(imageRouting) : [];
       const visualQueries = factualDescriptions.slice(0, 7).map(description => boundedQuery(
@@ -389,7 +503,7 @@ export class OnlinePipeline {
       let evidence: RecallEvidence[] = []; let digest: Digest | undefined; let reflection: Digest | undefined;
       let questions: readonly string[] = [];
       if (decision.mode !== 'chat') {
-        const literal = (): RecallPlan => withVisualQueries({ queries: [Array.from(message.text!).slice(0, 256).join('') || '记忆'], entities: [] });
+        const literal = (): RecallPlan => withVisualQueries({ queries: inputMessages.map(item => Array.from(item.text!).slice(0, 256).join('') || '记忆').slice(0, 8), entities: [] });
         const rounds = decision.mode === 'reflect' ? Math.min(3, snapshot.budgets.reflectMaxRecallRounds) : 1;
         for (let round = 0; round < rounds; round++) {
           const plan = await quality<RecallPlan>('recall', 'recall-plan', () => this.caller.structured('recall', PLANNER,
@@ -443,7 +557,7 @@ export class OnlinePipeline {
       const replyPayload = {
         current: currentData(), recent: recentData(),
         evidence: this.modelEvidence(evidence), synthesis: summaryData(reflection ?? digest) ?? null,
-        ...(initial.imageInput ? { imageStatus } : {}),
+        ...(hasImageInput ? { imageStatus } : {}),
         memoryStatus: evidence.length ? 'provided-evidence-only' : 'no-authorized-memory-evidence'
       };
 
@@ -475,7 +589,7 @@ export class OnlinePipeline {
         call.imageTokenReserve = imageTokenReserve;
         output = await this.caller.text('reply', system, replyPayload, call);
       }
-      if (initial.imageInput) {
+      if (hasImageInput) {
         const failed = imageStatus.filter(item => item.state === 'unavailable').map(item => item.index);
         const routerObserved = new Set(imageRouting?.images.map(item => item.index) ?? []);
         const unread = failed.filter(index => !routerObserved.has(index));
@@ -513,6 +627,15 @@ export class OnlinePipeline {
     } finally {
       clearTimeout(timer); this.options.signal.removeEventListener('abort', cancel); this.active.delete(replyId);
       this.diagnostics.delete(replyId);
+      const finishedKeys = Object.values(this.repository.read().replies).filter(reply => {
+        const main = reply.mergedInto ? this.repository.read().replies[reply.mergedInto] : reply;
+        return main && ['completed', 'partial', 'unknown', 'failed', 'cancelled'].includes(main.state);
+      }).map(reply => reply.messageKey);
+      this.messageRouter.cleanup(finishedKeys);
+      if (this.options.topicIndex && !this.options.signal.aborted) {
+        try { await this.options.topicIndex.cleanup(); }
+        catch (error) { this.diagnostic(replyId, error, 'online:topic-cleanup-failed'); }
+      }
     }
   }
 

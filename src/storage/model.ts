@@ -164,6 +164,11 @@ export const replySchema = z.object({
   state: z.enum(['pending', 'generating', 'prepared', 'sending', 'completed', 'partial', 'unknown', 'failed', 'cancelled']),
   /** Immutable admission marker; no default, preserving fingerprints of old records. No image payloads/URLs here. */
   imageInput: z.boolean().optional(),
+  /** One generated reply may consume several original messages; followers never dispatch. */
+  inputMessageKeys: z.array(key).min(1).max(10000).optional(),
+  mergedInto: key.optional(),
+  /** Includes images from merged messages without changing the immutable admission marker. */
+  mergedImageInput: z.boolean().optional(),
   outputHash: hash.optional(), cancellationCode: key.optional(), stageErrors: z.array(key).max(100).optional(),
   dshTurn: z.object({
     sessionId: key,
@@ -249,6 +254,14 @@ export const controlSchema = z.object({
   forgetTasks: z.record(key, forgetTaskSchema), refresh: z.record(key, refreshSchema),
   maintenance: z.record(key, maintenanceSchema),
   pausedBanks: z.record(key, key),
+  /** Per-conversation temporary knowledge bases, not long-term memory banks. */
+  topicIndex: z.object({
+    bases: z.record(key, key),
+    documents: z.record(key, z.object({
+      baseKey: key, marker: key, docId: key.optional(), mergeable: z.boolean().optional(),
+      mode: z.enum(['chat', 'recall', 'reflect']).optional(),
+    }).strict()),
+  }).strict().optional(),
 }).strict();
 export type ControlState = z.infer<typeof controlSchema>;
 export function emptyControlState(): ControlState {

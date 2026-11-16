@@ -42,6 +42,10 @@ export function readCompletedReply(events: readonly SessionEvent[], promptId: Me
   const users = events.filter(event => event.type === 'user/message' && event.data.source.kind === 'user');
   const [start] = starts; const [end] = ends; const [user] = users;
   
+logger?.warn("readCompletedReply",{
+  events:events,
+})
+
   if (starts.length !== 1 || ends.length !== 1 || users.length !== 1
     || !start || !end || !user || user.type !== 'user/message'
     || user.data.id !== promptId || end.data.turn !== start.data.turn

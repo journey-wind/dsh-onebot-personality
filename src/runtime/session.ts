@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm';
 import { StageCaller } from '../llm/calls.js';
+import { PendingTopicIndex } from './topic-index.js';
+import type { TopicKnowledgeService } from './topic-index.js';
 import { BankCoordinator } from '../memory/banks.js';
 import { DerivedManager } from '../memory/derived.js';
 import { EmbeddingRepairRunner } from '../memory/embedding-repair.js';
@@ -81,6 +83,8 @@ export class RuntimeSession {
   private readonly outbox: Outbox;
   private readonly ingress: Ingress;
   private readonly loop: WorkerLoop;
+  private readonly topicIndex: PendingTopicIndex | undefined;
+  private clearMessageCache: (() => void) | undefined;
   private stopPromise: Promise<void> | undefined;
   private unwatch: (() => void) | undefined;
   private readonly errors: string[] = [];
@@ -120,7 +124,7 @@ export class RuntimeSession {
     this.quota = options.providerQuota ?? new ProviderQuota({ readLimits: () => options.readConfiguration().config.budgets,
       ...(options.now ? { now: options.now } : {}) });
     this.queue = new RetainTaskQueue(repository, { isLive, ...(options.now ? { now: options.now } : {}),
-      onlineCongested: () => signal.aborted || Object.values(repository.read().replies).some(reply => reply.state === 'pending' || reply.state === 'generating') });
+      onlineCongested: () => signal.aborted || Object.values(repository.read().replies).some(reply => !reply.mergedInto && (reply.state === 'pending' || reply.state === 'generating')) });
     this.banks = new BankCoordinator(repository, adapter, { isLive, ...(options.now ? { now: options.now } : {}),
       ...(options.schedule ? { schedule: options.schedule } : {}) });
     this.embeddingRepair = new EmbeddingRepairRunner(repository, adapter, { signal, isLive,
@@ -145,7 +149,15 @@ export class RuntimeSession {
       { signal, isLive, admitCall, derived: this.derived, ...(options.now ? { now: options.now } : {}) });
     const recall = new RecallEngine(repository, adapter, this.policy, { readConfiguration, ...(options.now ? { now: options.now } : {}) });
     const processor = attachments ? (options.createImageProcessor?.(attachments) ?? new CurrentMessageImages(attachments)) : undefined;
+    this.topicIndex = typeof knowledge.search === 'function'
+      ? new PendingTopicIndex(repository, knowledge as TopicKnowledgeService, { isLive }) : undefined;
     const online = new OnlinePipeline(repository, this.policy, recall, caller, this.outbox, { signal,
+      ...(this.topicIndex ? { topicIndex: this.topicIndex } : {}),
+      imageLimits: {
+        maxImages: Math.min(config.vision.maxImages, attachments?.imageLimits.maxImagesPerMessage ?? config.vision.maxImages),
+        maxImageBytes: Math.min(config.vision.maxImageBytes, attachments?.imageLimits.maxImageBytes ?? config.vision.maxImageBytes),
+        maxMessageBytes: Math.min(config.vision.maxMessageBytes, attachments?.imageLimits.maxMessageImageBytes ?? config.vision.maxMessageBytes),
+      },
       ...(options.reportError ? { reportError: options.reportError } : {}),
       diagnosticOptions: { knownSecrets: config.onebot.token ? [config.onebot.token] : [], includeStack: true },
       ...(processor ? { vision: {
@@ -160,12 +172,14 @@ export class RuntimeSession {
       },
      ...(options.generateDshReply? { generateDshReply: options.generateDshReply }: {}),
     });
+    this.clearMessageCache = () => online.clearMessageCache();
     this.ingress = new Ingress(repository, { readConfiguration, readIdentity: () => this.transport.identity,
       resolveRoutes: options.resolveRoutes, availableDiskBytes: options.availableDiskBytes, signal, isLive });
     const maintenance = new MaintenanceRunner(repository, this.banks, { signal, isLive, embeddingRepair: this.embeddingRepair,
       ...(options.now ? { now: options.now } : {}) });
     this.loop = new WorkerLoop(repository, this.queue, online, retain, this.derived, maintenance, { signal, readConfiguration,
       ...(options.reportError ? { reportError: options.reportError } : {}),
+      ...(this.topicIndex ? { cleanupTopics: () => this.topicIndex!.cleanup() } : {}),
       stopOwnedWork: () => { this.fence(); void this.stop().catch(() => this.note('shutdown-failed')); }, ...(options.now ? { now: options.now } : {}),
       ...(options.schedule ? { schedule: options.schedule } : {}) });
   }
@@ -179,6 +193,7 @@ export class RuntimeSession {
     const first = !this.root.signal.aborted;
     if (first) this.root.abort();
     this.imageCandidates.clear();
+    this.clearMessageCache?.();
     this.queue?.stop(); if (this.ownsQuota) this.quota?.stop(); this.banks?.fence(); this.embeddingRepair?.fence();
     if (first) try { this.transport?.dispose(); } catch { this.note('transport-stop-failed'); }
   }

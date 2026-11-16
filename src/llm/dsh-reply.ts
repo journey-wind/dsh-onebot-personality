@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
-import type { AgentHandle, AgentSetup } from '@deepseek-ai/dsh-agent';
+import type { Agent, AgentHandle, AgentSetup } from '@deepseek-ai/dsh-agent';
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session/types';
@@ -14,7 +14,6 @@ import type { } from '@deepseek-ai/dsh-agent-preset-registry';
 import { abortable, estimateTextTokens, StageError, reportCallFailure } from './calls.js';
 import type { CallContext } from './calls.js';
 import { fingerprint } from './routes.js';
-import type { ResolvedRoute } from './routes.js';
 import type { ReplyConversation } from './dsh-reply-identity.js';
 import { DSH_REPLY_SESSION_PREFIX, dshReplySessionId } from './dsh-reply-identity.js';
 import { readStoredSession, readCompletedReply } from './dsh-reply-history.js';
@@ -47,7 +46,11 @@ export interface DshReplyInput {
   context: CallContext;
   prepareSession(sessionId: string, signal: AbortSignal): Promise<DshReplyCheckpoint>;
 }
-export type GenerateDshReply = (input: DshReplyInput) => Promise<string>;
+export interface GenerateDshReply {
+  (input: DshReplyInput): Promise<string>;
+  /** Prepare/find the DSH Agent and await quiescence without recording reply intent. */
+  waitForIdle?(conversation: ReplyConversation, context: CallContext): Promise<void>;
+}
 type ReplyPrompt = ReturnType<typeof createUserMessage>;
 export interface ActiveTurn {
   input: DshReplyInput;
@@ -79,10 +82,10 @@ function fail(turn: ActiveTurn, code: string): never {
   throw error;
 }
 
-async function openAgent(hostCtx: Context, ownerCtx: Context, input: DshReplyInput,
-  checkpoint: DshReplyCheckpoint, sessionId: SessionId,
-  workspace: Awaited<ReturnType<typeof ensureWorkspace>>, route: ResolvedRoute,
-  setup: AgentSetup, signal: AbortSignal, step: SetupStep): Promise<AgentHandle> {
+async function openAgent(hostCtx: Context, ownerCtx: Context, context: CallContext,
+  sessionId: SessionId, workspace: Awaited<ReturnType<typeof ensureWorkspace>>,
+  lifetimeSignal: AbortSignal, signal: AbortSignal, step: SetupStep,
+  own: (handle: AgentHandle) => void): Promise<Agent> {
   step('history-read');
   const stored = await readStoredSession(hostCtx, sessionId, signal);
   if (stored && (stored.header.id !== sessionId || stored.header.cwd !== workspace.path)) {
@@ -90,14 +93,21 @@ async function openAgent(hostCtx: Context, ownerCtx: Context, input: DshReplyInp
   }
   step('session-lookup');
   const agents = ownerCtx.get('agents');
-  if (!agents) {
-    throw new StageError('reply', 'dsh-reply-host-unavailable');
+  if (!agents) throw new StageError('reply', 'dsh-reply-host-unavailable');
+  const agent = agents.get(sessionId);
+  const session = hostCtx.sessions.get(sessionId);
+
+  hostCtx.logger.warn('dsh-session-state', {
+    sessionId, hasAgent: Boolean(agent), agentStatus: agent?.status,
+    hasSession: Boolean(session), sameSession: agent && session ? agent.session === session : undefined,
+  });
+  if (agent) {
+    if (agent.session.header.id !== sessionId || agent.session.header.cwd !== workspace.path
+      || session !== agent.session) throw new StageError('reply', 'dsh-history-unverified');
+    // Existing Agents retain their actual composition, including a different preset.
+    return agent;
   }
-  ownerCtx.logger.warn('当前sessionId：' + sessionId);
-  if (agents.get(sessionId) || hostCtx.sessions.get(sessionId)) {
-    throw new StageError('reply', 'dsh-session-busy');
-  }
-  const presetId = input.context.snapshot.replyExecution.agentPreset;
+  const presetId = context.snapshot.replyExecution.agentPreset;
   const presets = presetId ? ownerCtx.get('agentPresets') : undefined;
   if (presetId) {
     step('agent-preset');
@@ -105,67 +115,61 @@ async function openAgent(hostCtx: Context, ownerCtx: Context, input: DshReplyInp
     await presets.resolve(presetId);
     signal.throwIfAborted();
   }
-  step('authorize');
-  await input.context.authorize();
-  signal.throwIfAborted();
-  if (input.context.validateLive?.() !== true) throw new StageError('reply', 'authorization-invalid');
-  step('intent-record');
-  await checkpoint.recordIntent();
+  const route = context.snapshot.routes.reply;
   const agentStep = stored ? 'agent-resume' : 'agent-create';
-  const tracedSetup: AgentSetup = async (agentCtx, agent) => {
+  const setup: AgentSetup = async (agentCtx, created) => {
     if (presets) {
       step('agent-preset');
       await presets.mount(agentCtx, presetId);
-      signal.throwIfAborted();
-      // Existing reply sessions may predate preset support. Record the composition
-      // used for this turn so cold viewers/resume do not infer a preset-free scope.
-      const selected = agent.session.snapshotEvents().findLast(event => event.type === 'agent-preset/selected');
-      const recordedPreset = selected?.type === 'agent-preset/selected'
-        ? selected.data.agentPreset : agent.session.header.agentPreset;
-      if (recordedPreset !== presetId) agent.session.append('agent-preset/selected', { agentPreset: presetId });
+      lifetimeSignal.throwIfAborted();
+      const selected = created.session.snapshotEvents().findLast(event => event.type === 'agent-preset/selected');
+      const recorded = selected?.type === 'agent-preset/selected'
+        ? selected.data.agentPreset : created.session.header.agentPreset;
+      if (recorded !== presetId) created.session.append('agent-preset/selected', { agentPreset: presetId });
     }
-    const result = await setup(agentCtx, agent);
     step(agentStep);
-    return result;
   };
   const options = {
     agentOptions: {
-      provider: route.provider, model: route.model,
-      maxTokens: route.maxOutputTokens, ...(route.reasoningEffort === undefined ? {} : {
-        reasoningEffort: ReasoningEffortId(route.reasoningEffort),
-      })
-    }, setup: tracedSetup, signal
+      provider: route.provider, model: route.model, maxTokens: route.maxOutputTokens,
+      ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(route.reasoningEffort) }),
+    }, setup, signal: lifetimeSignal,
   };
-  step(agentStep);
-  const handle = stored
-    ? await agents.resume({ ...options, resumeSessionId: sessionId })
-    : await agents.create({
-      ...options, sessionId, meta: {
-        cwd: workspace.path, ...(presetId ? { agentPreset: presetId } : {}),
+  signal.throwIfAborted();
+  const opening = (async () => {
+    step(agentStep);
+    const handle = stored
+      ? await agents.resume({ ...options, resumeSessionId: sessionId })
+      : await agents.create({
+        ...options, sessionId, meta: {
+          cwd: workspace.path, ...(presetId ? { agentPreset: presetId } : {}),
+        }
+      });
+    step(agentStep);
+    try {
+      step('history-verify');
+      const loaded = handle.agent.session.snapshotEvents();
+      const prefix = stored?.events ?? [];
+      if (loaded.length < prefix.length || fingerprint(loaded.slice(0, prefix.length)) !== fingerprint(prefix)
+        || loaded.slice(prefix.length).some(event => event.type === 'turn/start' || event.type === 'user/message')
+        || handle.agent.inbox.nextTurn.length || handle.agent.inbox.nextStep.length) {
+        throw new StageError('reply', 'dsh-history-unverified');
       }
-    });
-  // A successful setup callback is followed by Host factory work. Its failures
-  // must be attributed to create/resume, not the last successful setup callback.
-  step(agentStep);
-  try {
-    step('history-verify');
-    // Creation hooks may append metadata, but must not consume input or change the verified prefix.
-    const loaded = handle.agent.session.snapshotEvents();
-    const prefix = stored?.events ?? [];
-    if (loaded.length < prefix.length || fingerprint(loaded.slice(0, prefix.length)) !== fingerprint(prefix)
-      || loaded.slice(prefix.length).some(event => event.type === 'turn/start' || event.type === 'user/message')
-      || handle.agent.inbox.nextTurn.length || handle.agent.inbox.nextStep.length) {
-      throw new StageError('reply', 'dsh-history-unverified');
+      step('workspace-attach');
+      await workspace.attachSession(sessionId);
+      // Retain only the lifecycle disposer, never an Agent lookup cache.
+      own(handle);
+      return handle.agent;
+    } catch (error) {
+      try { await handle.dispose(); }
+      catch (cleanupError) { step('agent-cleanup'); throw cleanupError; }
+      throw error;
     }
-    step('workspace-attach');
-    await workspace.attachSession(sessionId);
-    signal.throwIfAborted();
-    return handle;
-  } catch (error) {
-    try { await handle.dispose(); }
-    catch (cleanupError) { step('agent-cleanup'); throw cleanupError; }
-    throw error;
-  }
+  })();
+  const ready = await opening;
+  signal.throwIfAborted();
+  return ready;
+
 }
 
 async function* guardedStream(turn: ActiveTurn, request: GenerateOptions,
@@ -248,122 +252,244 @@ function installToolGuards(turn: ActiveTurn, active: Map<string, ActiveTurn>): (
   return () => { unpre(); unexecute(); };
 }
 
-// Share the reservation with every binding of one Host activation, including the opening/closing window.
-const reservations = new WeakMap<Map<string, ActiveTurn>, Set<string>>();
+// Queue the whole prepare/turn/flush/cleanup window across all bindings of one Host.
+const queues = new WeakMap<Map<string, ActiveTurn>, Map<string, Promise<void>>>();
+async function queued<T>(tails: Map<string, Promise<void>>, id: string, signal: AbortSignal,
+  run: () => Promise<T>): Promise<T> {
+  const previous = tails.get(id) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  tails.set(id, tail);
+  try {
+    await abortable(previous, signal);
+    signal.throwIfAborted();
+    return await run();
+  } finally {
+    release();
+    void tail.then(() => { if (tails.get(id) === tail) tails.delete(id); });
+  }
+}
+
+function installTurn(turn: ActiveTurn, active: Map<string, ActiveTurn>, step: SetupStep): () => void {
+  const removers: (() => void)[] = [];
+  const cleanup = () => { for (const remove of removers.reverse()) remove(); };
+  try {
+    const { agent, input, signal } = turn;
+    const allowed = new Set(input.context.snapshot.personality.allowedTools);
+    step('agent-tools');
+    removers.push(agent.ctx.tools.restrict({ allow: [...allowed] }));
+    removers.push(agent.ctx.tools.guard(exec => {
+      if (exec.agent !== agent || active.get(agent.id) !== turn || signal.aborted
+        || input.context.validateLive?.() !== true) return 'OneBot reply authorization is no longer valid.';
+      const transport = exec.name === RUN_CODE_NAME && !exec.parent && allowed.size > 0;
+      return allowed.has(exec.name) || transport ? undefined : 'Tool is outside this personality allowlist.';
+    }));
+    step('agent-prompt');
+    removers.push(agent.ctx.systemPrompt.section({
+      name: 'onebot-personality:reply', order: 0,
+      text: input.system, complete: true, interpolate: false
+    }));
+    removers.push(installToolGuards(turn, active));
+    removers.push(agent.ctx.on('agent/request', async (request, next) => {
+      const config = await next();
+      if (request.agent !== agent || active.get(agent.id) !== turn) fail(turn, 'dsh-unowned-request');
+      await assertTurnLive(turn);
+      return { ...config, maxTokens: input.context.snapshot.routes.reply.maxOutputTokens };
+    }));
+    return cleanup;
+  } catch (error) { cleanup(); throw error; }
+}
+
 export function createBoundDshReplyGenerator({ hostCtx, ownerCtx, active, hostSignal }: {
   hostCtx: Context; ownerCtx: Context; active: Map<string, ActiveTurn>; hostSignal: AbortSignal;
 }): GenerateDshReply {
   const ownerLifetime = new AbortController();
-  ownerCtx.effect(() => () => { ownerLifetime.abort(new StageError('reply', 'dsh-reply-owner-stopped')); });
+  const disposers = new Set<AgentHandle['dispose']>();
   const boundSignal = AbortSignal.any([hostSignal, ownerLifetime.signal]);
-  let busy = reservations.get(active);
-  if (!busy) { busy = new Set(); reservations.set(active, busy); }
-  const held = busy;
-  return async input => {
-    const { context } = input; const route = context.snapshot.routes.reply;
+  const pending = new Set<Promise<unknown>>();
+  ownerCtx.effect(() => async () => {
+    ownerLifetime.abort(new StageError('reply', 'dsh-reply-owner-stopped'));
+    await Promise.allSettled([...pending]);
+    const results = await Promise.allSettled([...disposers].map(dispose => dispose()));
+    disposers.clear();
+    const failed = results.filter(result => result.status === 'rejected');
+    if (failed.length) throw new AggregateError(failed.map(result => result.reason), 'DSH reply Agent cleanup failed');
+  });
+  let tails = queues.get(active);
+  if (!tails) { tails = new Map(); queues.set(active, tails); }
+  const queue = tails;
+  const own = (handle: AgentHandle) => { disposers.add(handle.dispose); };
+  const track = <T>(operation: Promise<T>): Promise<T> => {
+    pending.add(operation);
+    void operation.then(() => pending.delete(operation), () => pending.delete(operation));
+    return operation;
+  };
+  const requestSignal = (context: CallContext) => {
     boundSignal.throwIfAborted(); context.signal.throwIfAborted();
     const deadlineAt = Math.min(context.budget.deadlineAt, context.deadlineAt ?? Infinity,
-      Date.now() + route.timeoutMs);
+      Date.now() + context.snapshot.routes.reply.timeoutMs);
     const remaining = deadlineAt - Date.now();
     if (remaining <= 0) {
       const error = new StageError('reply', 'deadline');
       reportCallFailure(error, context, { stage: 'reply', phase: 'budget', code: 'deadline', deadlineAt });
       throw error;
     }
-    const signal = AbortSignal.any([boundSignal, context.signal, AbortSignal.timeout(remaining)]);
+    return { deadlineAt, signal: AbortSignal.any([boundSignal, context.signal, AbortSignal.timeout(remaining)]) };
+  };
+  const prepare = async (conversation: ReplyConversation, context: CallContext, signal: AbortSignal, step: SetupStep) => {
+    const workspace = await ensureWorkspace(hostCtx, context.snapshot.replyExecution.workspaceRoot,
+      context.snapshot.personality.id, signal, step);
+    return { workspace, sessionId: SessionId(dshReplySessionId(conversation, workspace.path)) };
+  };
+  const resolveIdle = async (context: CallContext, sessionId: SessionId,
+    workspace: Awaited<ReturnType<typeof ensureWorkspace>>, signal: AbortSignal, step: SetupStep): Promise<Agent> => {
+    for (; ;) {
+      signal.throwIfAborted();
+      step('authorize');
+      await abortable(context.authorize(), signal);
+      if (context.validateLive?.() !== true) throw new StageError('reply', 'authorization-invalid');
+      const agent = await openAgent(hostCtx, ownerCtx, context, sessionId, workspace, boundSignal, signal, step, own);
+      step('session-wait-idle');
+      await abortable(agent.whenIdle(), signal);
+      signal.throwIfAborted();
+      const agents = ownerCtx.get('agents');
+      if (!agents) {
+        throw new StageError('reply', 'dsh-reply-host-unavailable');
+      }
+      if (agents.get(sessionId) !== agent) continue;
+      if (hostCtx.sessions.get(sessionId) !== agent.session) throw new StageError('reply', 'dsh-history-unverified');
+      await abortable(context.authorize(), signal);
+      signal.throwIfAborted();
+      if (context.validateLive?.() !== true) throw new StageError('reply', 'authorization-invalid');
+      return agent;
+    }
+  };
+  const generate: GenerateDshReply = input => track((async () => {
+    const { context } = input; const route = context.snapshot.routes.reply;
+    const { deadlineAt, signal } = requestSignal(context);
     const serialized = JSON.stringify(input.payload);
     if (serialized === undefined) throw new StageError('reply', 'non-json-input');
     const prompt = createUserMessage({ content: [{ type: 'text', text: serialized }, ...(context.images ?? [])], source: { kind: 'user' } });
     let setupStep = 'workspace-directory';
     const step: SetupStep = value => { setupStep = value; };
-    let workspace: Awaited<ReturnType<typeof ensureWorkspace>>;
+    let turn: ActiveTurn | undefined;
     try {
-      workspace = await ensureWorkspace(hostCtx, context.snapshot.replyExecution.workspaceRoot,
-        context.snapshot.personality.id, signal, step);
-    } catch (error) {
-      reportCallFailure(error, context, {
-        stage: 'reply', phase: 'dsh-setup', setupStep, code: 'dsh-workspace-unavailable', deadlineAt, signal,
-        sensitiveTexts: [input.system, serialized]
-      });
-      throw error;
-    }
-    const sessionId = SessionId(dshReplySessionId(input.conversation, workspace.path));
-
-    hostCtx.logger.warn('llm/stream', {
-      sessionId: sessionId,
-      workspace: workspace.path,
-    });
-
-    if (held.has(sessionId) || active.has(sessionId)) throw new StageError('reply', 'dsh-session-busy');
-    held.add(sessionId);
-    let handle: AgentHandle | undefined; let turn: ActiveTurn | undefined;
-    let untools: (() => void) | undefined;
-    let cancel: (() => void) | undefined;
-    try {
-      step('checkpoint-prepare');
-      const checkpoint = await input.prepareSession(sessionId, signal);
-      signal.throwIfAborted();
-      handle = await openAgent(hostCtx, ownerCtx, input, checkpoint, sessionId, workspace, route, (agentCtx, agent) => {
-        step('agent-tools');
-        const allowed = new Set(context.snapshot.personality.allowedTools);
-        agentCtx.tools.restrict({ allow: [...allowed] });
-        // Monotonic guard also covers scope-local tools and PTC inner dispatches.
-        agentCtx.tools.guard(exec => {
-          if (exec.agent !== agent || signal.aborted || context.validateLive?.() !== true) {
-            return 'OneBot reply authorization is no longer valid.';
+      const { workspace, sessionId } = await prepare(input.conversation, context, signal, step);
+      hostCtx.logger.warn('llm/stream', { sessionId, workspace: workspace.path });
+      return await queued(queue, sessionId, signal, async () => {
+        let agent: Agent | undefined;
+        let cleanup: (() => void) | undefined;
+        let cancel: (() => void) | undefined;
+        let submitted = false; let turnStartOffset = 0;
+        try {
+          step('checkpoint-prepare');
+          const checkpoint = await input.prepareSession(sessionId, signal);
+          for (; ;) {
+            agent = await resolveIdle(context, sessionId, workspace, signal, step);
+            // Only this synchronous acquisition error is retryable; callback failures are not.
+            let maintenance: Promise<void>;
+            try {
+              maintenance = agent.runMaintenance(async maintenanceSignal => {
+                signal.throwIfAborted(); maintenanceSignal.throwIfAborted();
+                const agents = ownerCtx.get('agents');
+                if (!agents) {
+                  throw new StageError('reply', 'dsh-reply-host-unavailable');
+                }
+                if (agents.get(sessionId) !== agent) {
+                  throw new StageError('reply', 'dsh-agent-replaced');
+                }
+                if (agent!.inbox.nextTurn.length || agent!.inbox.nextStep.length) throw new StageError('reply', 'dsh-history-unverified');
+                step('authorize');
+                await abortable(context.authorize(), signal);
+                if (context.validateLive?.() !== true) throw new StageError('reply', 'authorization-invalid');
+                step('intent-record'); await checkpoint.recordIntent();
+                signal.throwIfAborted(); maintenanceSignal.throwIfAborted();
+                turn = {
+                  input, agent: agent!, prompt, signal, deadlineAt, steps: 0,
+                  maxSteps: context.snapshot.replyExecution.maxSteps, streamInFlight: false, outputBytes: 0
+                };
+                active.set(sessionId, turn);
+                cleanup = installTurn(turn, active, step);
+                const model = (agent as Agent & {
+                  model?: {
+                    select(selection: {
+                      provider: string; model: string; reasoningEffort?: ReturnType<typeof ReasoningEffortId>;
+                    }): void
+                  }
+                }).model;
+                if (!model || typeof model.select !== 'function') throw new StageError('reply', 'dsh-reply-host-incompatible');
+                model.select({
+                  provider: route.provider, model: route.model,
+                  ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(route.reasoningEffort) })
+                });
+                await assertTurnLive(turn);
+                step('turn-init');
+                turnStartOffset = agent!.session.seq;
+                cancel = () => { if (submitted && active.get(sessionId) === turn) agent!.cancel({ kind: 'hook', reason: 'onebot-reply-stopped' }); };
+                signal.addEventListener('abort', cancel, { once: true });
+                signal.throwIfAborted(); maintenanceSignal.throwIfAborted();
+                submitted = true;
+                agent!.followup(prompt);
+              });
+            } catch (error) {
+              if (error instanceof Error && error.message === `agent "${agent.id}" already has active work`) continue;
+              throw error;
+            }
+            await maintenance;
+            break;
           }
-          const transport = exec.name === RUN_CODE_NAME && !exec.parent && allowed.size > 0;
-          return allowed.has(exec.name) || transport ? undefined : 'Tool is outside this personality allowlist.';
-        });
-        step('agent-prompt');
-        agentCtx.systemPrompt.section({
-          name: 'onebot-personality:reply', order: 0,
-          text: input.system, complete: true, interpolate: false
-        });
-      }, signal, step);
-      step('turn-init');
-      const { agent } = handle;
-      turn = {
-        input, agent, prompt, signal, deadlineAt, steps: 0,
-        maxSteps: context.snapshot.replyExecution.maxSteps, streamInFlight: false, outputBytes: 0
-      };
-      active.set(sessionId, turn);
-      untools = installToolGuards(turn, active);
-      cancel = () => agent.cancel({ kind: 'hook', reason: 'onebot-reply-stopped' });
-      signal.addEventListener('abort', cancel, { once: true });
-      signal.throwIfAborted();
-      await assertTurnLive(turn);
-      const turnStartOffset = agent.session.seq;
-      agent.followup(prompt);
-      await abortable(agent.whenIdle(), signal);
-      await assertTurnLive(turn);
-      if (!await hostCtx.sessions.flush(agent.session)) throw new StageError('reply', 'dsh-flush-unverified');
-      const stored = await readStoredSession(hostCtx, sessionId, signal);
-      if (!stored || stored.header.id !== sessionId || stored.header.cwd !== workspace.path) {
-        throw new StageError('reply', 'dsh-checkpoint-unavailable');
-      }
-      await assertTurnLive(turn);
-      await checkpoint.recordCompletion(stored.eventCount);
-      if (turn.failure) throw turn.failure;
-      return readCompletedReply(stored.events.slice(turnStartOffset), prompt.id, hostCtx.logger('onebot-personality:reply-history'));
+          await abortable(agent.whenIdle(), signal);
+          await assertTurnLive(turn!);
+          if (!await hostCtx.sessions.flush(agent.session)) throw new StageError('reply', 'dsh-flush-unverified');
+          const stored = await readStoredSession(hostCtx, sessionId, signal);
+          if (!stored || stored.header.id !== sessionId || stored.header.cwd !== workspace.path) {
+            throw new StageError('reply', 'dsh-checkpoint-unavailable');
+          }
+          await assertTurnLive(turn!);
+          await checkpoint.recordCompletion(stored.eventCount);
+          if (turn!.failure) throw turn!.failure;
+          return readCompletedReply(stored.events.slice(turnStartOffset), prompt.id, hostCtx.logger('onebot-personality:reply-history'));
+        } finally {
+          // A cancelled waiter never cancels another caller. Once submitted, drain OUR work
+          // with the guards still installed before releasing the same-session queue.
+          try { if (submitted) await agent!.whenIdle(); }
+          finally {
+            if (cancel) signal.removeEventListener('abort', cancel);
+            try { cleanup?.(); }
+            finally { if (turn && active.get(sessionId) === turn) active.delete(sessionId); }
+          }
+        }
+      });
     } catch (error) {
       if (!turn?.diagnosticReported) reportCallFailure(error, context, {
-        stage: 'reply', phase: turn ? 'dsh-turn' : 'dsh-setup', ...(!turn ? { setupStep } : {}),
-        code: error instanceof StageError ? error.code : 'dsh-reply-runtime-error', deadlineAt, signal,
-        sensitiveTexts: [input.system, serialized]
+        stage: 'reply', phase: turn && setupStep === 'turn-init' ? 'dsh-turn' : 'dsh-setup', setupStep,
+        code: error instanceof StageError ? error.code : setupStep.startsWith('workspace-') ? 'dsh-workspace-unavailable' : 'dsh-reply-runtime-error',
+        deadlineAt, signal, sensitiveTexts: [input.system, serialized],
       });
       throw error;
-    } finally {
-      if (cancel) signal.removeEventListener('abort', cancel);
-      // Keep guards and the reservation until all tools/driver/persistence have drained.
-      try { await handle?.dispose(); }
-      finally {
-        untools?.();
-        if (turn && active.get(sessionId) === turn) active.delete(sessionId);
-        held.delete(sessionId);
-      }
     }
-  };
+  })());
+  generate.waitForIdle = (conversation, context) => track((async () => {
+    const { signal, deadlineAt } = requestSignal(context);
+    let setupStep = 'workspace-directory';
+    const step: SetupStep = value => { setupStep = value; };
+    try {
+      step('authorize');
+      await abortable(context.authorize(), signal);
+      signal.throwIfAborted();
+      if (context.validateLive?.() !== true) throw new StageError('reply', 'authorization-invalid');
+      const { workspace, sessionId } = await prepare(conversation, context, signal, step);
+      await queued(queue, sessionId, signal, async () => { await resolveIdle(context, sessionId, workspace, signal, step); });
+    } catch (error) {
+      reportCallFailure(error, context, {
+        stage: 'reply', phase: 'dsh-setup', setupStep,
+        code: error instanceof StageError ? error.code : 'dsh-reply-runtime-error', deadlineAt, signal
+      });
+      throw error;
+    }
+  })());
+  return generate;
 }
 
 export interface OneBotDshReplyHost {
@@ -394,6 +520,20 @@ function installReplyGuards(hostCtx: Context, active: Map<string, ActiveTurn>, h
     await assertTurnLive(turn);
     turn.turnNumber = request.turn; turn.stepNumber = request.step; turn.steps++;
     return decision;
+  });
+  hostCtx.on('tools/pre-execute', async (exec, next) => {
+    const agent = exec.agent;
+    if (!agent?.id.startsWith(DSH_REPLY_SESSION_PREFIX)) return next();
+    if (active.get(agent.id)?.agent !== agent || hostSignal.aborted) {
+      return { kind: 'deny', reason: 'OneBot reply has no active authorized turn.' };
+    }
+    return next();
+  });
+  hostCtx.on('tools/execute', async (exec, next) => {
+    const agent = exec.agent;
+    if (agent?.id.startsWith(DSH_REPLY_SESSION_PREFIX)
+      && (active.get(agent.id)?.agent !== agent || hostSignal.aborted)) throw new StageError('reply', 'dsh-unowned-tool');
+    return next();
   });
   hostCtx.on('llm/stream', (request, next) => {
     // Host title generation shares the session ID but owns its route, deadline and budget.
