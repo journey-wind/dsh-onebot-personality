@@ -7,6 +7,8 @@ import { captureDiagnostic } from '../runtime/diagnostics.js';
 import type { DiagnosticOptions } from '../runtime/diagnostics.js';
 import { reportError } from '../runtime/error-log.js';
 import type { ErrorReporter } from '../runtime/error-log.js';
+import { reportResponse } from '../runtime/response-log.js';
+import type { ResponseReporter } from '../runtime/response-log.js';
 
 export class StageError extends Error {
   override readonly name = 'StageError';
@@ -178,7 +180,8 @@ export function estimateNativeImageTokens(images: readonly ImageBlock[]): number
 /** No Agent, tool schema, fallback provider, or hidden sixth chat route is created. */
 export class StageCaller {
   constructor(private readonly llm: Pick<LlmRuntime, 'prepareCall'> & Partial<Pick<LlmRuntime, 'imageRequestPricing'>>, private readonly maxResponseBytes = 131_072,
-    private readonly readImageEpoch?: () => object | undefined) {}
+    private readonly readImageEpoch?: () => object | undefined,
+    private readonly reportOutput?: ResponseReporter) {}
 
   /** Registry-only preflight, not a model dispatch. Pricing availability is NOT capability. */
   async supportsImages(stage: ImageStage, snapshot: ConfigSnapshot, signal: AbortSignal): Promise<boolean> {
@@ -357,6 +360,7 @@ export class StageCaller {
       const output = await this.collect(stage, prepared.stream(options), signal);
       await authorize();
       live();
+      reportResponse(this.reportOutput, stage, output);
       return output;
     } catch (error) {
       if (error instanceof DispatchDeferred) throw error;

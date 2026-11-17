@@ -17,6 +17,7 @@ import { fingerprint } from './routes.js';
 import type { ReplyConversation } from './dsh-reply-identity.js';
 import { DSH_REPLY_SESSION_PREFIX, dshReplySessionId } from './dsh-reply-identity.js';
 import { readStoredSession, readCompletedReply } from './dsh-reply-history.js';
+import { createResponseReporter, reportResponse } from '../runtime/response-log.js';
 export { readStoredSession, readCompletedReply } from './dsh-reply-history.js';
 
 type SetupStep = (step: string) => void;
@@ -97,10 +98,6 @@ async function openAgent(hostCtx: Context, ownerCtx: Context, context: CallConte
   const agent = agents.get(sessionId);
   const session = hostCtx.sessions.get(sessionId);
 
-  hostCtx.logger.warn('dsh-session-state', {
-    sessionId, hasAgent: Boolean(agent), agentStatus: agent?.status,
-    hasSession: Boolean(session), sameSession: agent && session ? agent.session === session : undefined,
-  });
   if (agent) {
     if (agent.session.header.id !== sessionId || agent.session.header.cwd !== workspace.path
       || session !== agent.session) throw new StageError('reply', 'dsh-history-unverified');
@@ -304,6 +301,7 @@ function installTurn(turn: ActiveTurn, active: Map<string, ActiveTurn>, step: Se
 export function createBoundDshReplyGenerator({ hostCtx, ownerCtx, active, hostSignal }: {
   hostCtx: Context; ownerCtx: Context; active: Map<string, ActiveTurn>; hostSignal: AbortSignal;
 }): GenerateDshReply {
+  const reportOutput = createResponseReporter(name => hostCtx.logger(name));
   const ownerLifetime = new AbortController();
   const disposers = new Set<AgentHandle['dispose']>();
   const boundSignal = AbortSignal.any([hostSignal, ownerLifetime.signal]);
@@ -376,7 +374,7 @@ export function createBoundDshReplyGenerator({ hostCtx, ownerCtx, active, hostSi
     let turn: ActiveTurn | undefined;
     try {
       const { workspace, sessionId } = await prepare(input.conversation, context, signal, step);
-      hostCtx.logger.warn('llm/stream', { sessionId, workspace: workspace.path });
+      
       return await queued(queue, sessionId, signal, async () => {
         let agent: Agent | undefined;
         let cleanup: (() => void) | undefined;
@@ -449,7 +447,9 @@ export function createBoundDshReplyGenerator({ hostCtx, ownerCtx, active, hostSi
           await assertTurnLive(turn!);
           await checkpoint.recordCompletion(stored.eventCount);
           if (turn!.failure) throw turn!.failure;
-          return readCompletedReply(stored.events.slice(turnStartOffset), prompt.id, hostCtx.logger('onebot-personality:reply-history'));
+          const output = readCompletedReply(stored.events.slice(turnStartOffset), prompt.id, hostCtx.logger('onebot-personality:reply-history'));
+          reportResponse(reportOutput, 'reply', output);
+          return output;
         } finally {
           // A cancelled waiter never cancels another caller. Once submitted, drain OUR work
           // with the guards still installed before releasing the same-session queue.
@@ -538,10 +538,6 @@ function installReplyGuards(hostCtx: Context, active: Map<string, ActiveTurn>, h
   hostCtx.on('llm/stream', (request, next) => {
     // Host title generation shares the session ID but owns its route, deadline and budget.
     // It is not an Agent reply step and must not mutate the active reply's failure/budget state.
-    hostCtx.logger.warn('llm/stream', {
-      sessionId: request.sessionId,
-      purpose: request.purpose,
-    });
 
     if (request.purpose === 'session-title') return next();
 

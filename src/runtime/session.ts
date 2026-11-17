@@ -20,6 +20,7 @@ import { ConfigurationCoordinator, RuntimeError } from './configuration.js';
 import type { ConfigurationReader, CurrentConfiguration } from './configuration.js';
 import { reportError } from './error-log.js';
 import type { ErrorReporter } from './error-log.js';
+import type { ResponseReporter } from './response-log.js';
 import { Ingress, inboundBodyHash } from './ingress.js';
 import type { IngressDependencies } from './ingress.js';
 import { MaintenanceRunner } from './maintenance.js';
@@ -41,6 +42,7 @@ export type RuntimeTransport = Pick<OneBotClient, 'start' | 'dispose' | 'identit
 export interface RuntimeSessionOptions {
   readConfiguration: ConfigurationReader;
   reportError?: ErrorReporter;
+  reportResponse?: ResponseReporter;
   /** Host-owned across configuration-driven sessions. Borrowed counters are never reset/stopped here. */
   providerQuota?: ProviderQuota;
   /** Borrowed Host attachment capability bound to one live Cordis injection activation. */
@@ -119,7 +121,7 @@ export class RuntimeSession {
     };
     const isLive = () => this.live();
     const adapter = new KnowledgeAdapter(knowledge, { isLive });
-    const caller = new StageCaller(llm, 131_072, options.readImageEpoch);
+    const caller = new StageCaller(llm, 131_072, options.readImageEpoch, options.reportResponse);
     this.ownsQuota = options.providerQuota === undefined;
     this.quota = options.providerQuota ?? new ProviderQuota({ readLimits: () => options.readConfiguration().config.budgets,
       ...(options.now ? { now: options.now } : {}) });

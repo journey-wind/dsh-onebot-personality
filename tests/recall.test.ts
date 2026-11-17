@@ -28,6 +28,7 @@ function provenance(f: Fixture, messageKey: string): Provenance {
 interface MemoryInput {
   id: string; body: string; messageKey?: string; version?: number; kind?: MemoryVersion['kind'];
   entities?: string[]; eventStart?: number; eventEnd?: number; provenance?: Provenance;
+  fact?: MemoryVersion['fact']; evidence?: MemoryVersion['evidence']; referenceOnly?: boolean;
 }
 async function setup(input: Record<string, unknown> = {}) {
   const f = await runtimeFixture(input);
@@ -63,6 +64,9 @@ async function setup(input: Record<string, unknown> = {}) {
         bankKey, kind: input.kind ?? 'world', provenance: p, contentHash: encoded.hash, writeIntentId: encoded.header.writeIntentId,
         state: 'active', vectorState: 'not_requested', docId, text: encoded.text, active: true, tombstoned: false,
         stale: false, freshness: 'fresh', createdAt: f.now, entities: input.entities ?? [],
+        ...(input.fact === undefined ? {} : { fact: input.fact }),
+        ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+        ...(input.referenceOnly === undefined ? {} : { referenceOnly: input.referenceOnly }),
         ...(input.eventStart === undefined ? {} : { eventStart: input.eventStart }),
         ...(input.eventEnd === undefined ? {} : { eventEnd: input.eventEnd }) };
     });
@@ -90,6 +94,24 @@ async function setup(input: Record<string, unknown> = {}) {
   service.calls.length = 0;
   return { f, messageKey, bank, service, adapter, policy, engineFor, add };
 }
+
+test('fixed historical fact dependencies remain authorized but are not directly recalled as current facts', async () => {
+  const s = await setup(); const p = provenance(s.f, s.messageKey);
+  await s.add([{ id: 'old-fixed', body: 'old historical tea', referenceOnly: true }]);
+  const refs = { ...p, dependencyVersions: [{ memoryId: 'old-fixed', version: 1 }] };
+  const fact = { content: '用户今天报告喜欢茶', quote: 'today tea', confidence: 'reported' as const, inferred: true,
+    timeliness: 'permanent-effect' as const, support: [{ evidenceId: null, quote: 'today tea' }], opposition: [],
+    eventTime: { expression: '', precision: 'unknown' as const, ambiguous: true }, entities: [], relations: [] };
+  await s.add([{ id: 'current-head', body: 'current tea', provenance: refs, fact,
+    evidence: [{ evidenceId: 'old-fixed', recordId: 'fixed', factRef: { memoryId: 'old-fixed', version: 1 },
+      quote: '完整旧事实summary', author: 'qq:200', family: 'world', observedAt: s.f.now, timeSource: 'message',
+      timeZone: 'Asia/Shanghai', entityScope: 'fixed', qqIds: ['200'], provenance: p }] }]);
+  const result = await s.engineFor().retrieve(s.messageKey, { queries: ['tea'] });
+  assert.deepEqual(result.evidence.map(e => e.memoryId), ['current-head']);
+  assert.equal(result.evidence[0]!.timeliness, 'permanent-effect'); assert.equal(result.evidence[0]!.inferred, true);
+  assert.deepEqual(result.evidence[0]!.factReferences, [{ memoryId: 'old-fixed', version: 1, summary: '完整旧事实summary' }]);
+  assert.ok(result.provenance!.dependencyVersions.some(d => d.memoryId === 'old-fixed' && d.version === 1));
+});
 
 test('empty authorized metadata performs zero knowledge calls, even with lexical/entity/time conditions', async () => {
   const s = await setup();

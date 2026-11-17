@@ -6,6 +6,9 @@ import { createSnapshot, inheritRoute } from '../src/llm/routes.js';
 import type { FiveRoutes } from '../src/llm/routes.js';
 import { CallBudget, StageCaller } from '../src/llm/calls.js';
 import type { CallContext } from '../src/llm/calls.js';
+import type { ResponseReporter } from '../src/runtime/response-log.js';
+import { MessageRouter } from '../src/runtime/message-router.js';
+import { runtimeFixture } from './helpers/runtime.js';
 
 function context(overrides: Partial<CallContext> = {}): CallContext {
   const config = parseConfig();
@@ -23,7 +26,7 @@ function context(overrides: Partial<CallContext> = {}): CallContext {
   };
 }
 
-function mock(outputs: Array<{ text: string; finish?: 'stop' | 'max-tokens' }>) {
+function mock(outputs: Array<{ text: string; finish?: 'stop' | 'max-tokens' }>, reportOutput?: ResponseReporter) {
   const calls: GenerateOptions[] = [];
   let index = 0;
   const llm: Pick<LlmRuntime, 'prepareCall'> = {
@@ -42,7 +45,7 @@ function mock(outputs: Array<{ text: string; finish?: 'stop' | 'max-tokens' }>) 
       },
     }),
   };
-  return { calls, caller: new StageCaller(llm), llm };
+  return { calls, caller: new StageCaller(llm, 131_072, undefined, reportOutput), llm };
 }
 
 const parseMode = (value: unknown): { mode: 'recall' | 'reflect' } => {
@@ -67,6 +70,90 @@ test('all calls keep exact stage route and budgets; no tools or purpose are supp
     assert.equal(call.purpose, undefined);
     assert.equal(call.signal?.aborted, false);
   }
+});
+
+test('all five slots report their original complete output without changing budgets or routes', async () => {
+  const rows: Array<[string, string]> = [];
+  const outputs = STAGES.map(stage => ({ text: ` ${stage}\n正文 %s {"value":1} ` }));
+  const { caller, calls } = mock(outputs, (stage, output) => { rows.push([stage, output]); });
+  const ctx = context();
+  for (const [index, stage] of STAGES.entries()) {
+    assert.equal(await caller.text(stage, 'system not logged', { text: 'input not logged' }, ctx), outputs[index]!.text);
+  }
+  assert.deepEqual(rows, STAGES.map((stage, index) => [stage, outputs[index]!.text]));
+  assert.equal(ctx.budget.calls, 5);
+  assert.deepEqual(calls.map(call => call.provider), STAGES.map(stage => `p-${stage}`));
+});
+
+for (const repaired of [' {"mode":"reflect"}\n', '{"mode":"invalid"}']) {
+  test(`structured logging preserves both original attempts: ${repaired.trim()}`, async () => {
+    const rows: string[] = [];
+    const { caller, calls } = mock([{ text: 'not JSON' }, { text: repaired }], (_stage, output) => { rows.push(output); });
+    const ctx = context();
+    const result = caller.structured('router', 'route only', {}, parseMode, ctx);
+    if (repaired.includes('invalid')) await assert.rejects(result, /invalid-structured-output/);
+    else assert.deepEqual(await result, { mode: 'reflect' });
+    assert.deepEqual(rows, ['not JSON', repaired]);
+    assert.equal(calls.length, 2);
+    assert.equal(ctx.budget.calls, 2);
+  });
+}
+
+test('response reporter failures neither trigger JSON repair nor consume another call', async () => {
+  const { caller, calls } = mock([{ text: '{"mode":"recall"}' }], () => { throw new Error('logger failed'); });
+  const ctx = context();
+  assert.deepEqual(await caller.structured('recall', 'plan', {}, parseMode, ctx), { mode: 'recall' });
+  assert.equal(calls.length, 1);
+  assert.equal(ctx.budget.calls, 1);
+});
+
+test('incomplete, cancelled, expired and revoked outputs do not produce response logs', async () => {
+  const rows: string[] = [];
+  const { caller, calls } = mock([
+    { text: 'partial', finish: 'max-tokens' }, { text: 'revoked output' },
+  ], (_stage, output) => { rows.push(output); });
+  await assert.rejects(caller.text('reply', 'system', {}, context()), /incomplete-output/);
+  let checks = 0;
+  await assert.rejects(caller.text('reply', 'system', {}, context({ authorize: async () => {
+    if (++checks === 3) throw new Error('revoked');
+  } })));
+  const controller = new AbortController(); controller.abort();
+  await assert.rejects(caller.text('retain', 'system', {}, context({ signal: controller.signal })));
+  await assert.rejects(caller.text('retain', 'system', {}, context({ budget: new CallBudget(0, 12, 1000000) })));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(rows, []);
+});
+
+test('response logging excludes reasoning blocks', async () => {
+  const { llm } = mock([{ text: 'unused' }]);
+  const rows: string[] = [];
+  const caller = new StageCaller({ prepareCall: async config => ({
+    ...await llm.prepareCall(config),
+    stream: async function* (): AsyncIterable<StreamChunk> {
+      yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'private reasoning' } };
+      yield { type: 'block-end', index: 1, block: { type: 'text', text: 'visible response' } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  }) }, 131_072, undefined, (_stage, output) => { rows.push(output); });
+  assert.equal(await caller.text('reply', 'system', {}, context()), 'visible response');
+  assert.deepEqual(rows, ['visible response']);
+});
+
+test('message router cache and durable prior reuse do not duplicate response logs', async () => {
+  const f = await runtimeFixture(); await f.admit();
+  const message = Object.values(f.repository.read().messages)[0]!;
+  const rows: string[] = [];
+  const prior = { topicText: 'test topic', mode: 'chat' as const, mergeable: true };
+  const { caller, calls } = mock([{ text: JSON.stringify(prior) }], (_stage, output) => { rows.push(output); });
+  const router = new MessageRouter(caller);
+  const ctx = context({ validateLive: () => true });
+  const [first, shared] = await Promise.all([router.analyse(message, ctx), router.analyse(message, ctx)]);
+  assert.equal(first, shared);
+  assert.equal(await router.analyse(message, ctx), first);
+  router.clear();
+  assert.equal((await router.analyse(message, ctx, prior)).topicText, prior.topicText);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(rows, [JSON.stringify(prior)]);
 });
 
 test('JSON repair calls the same slot once and consumes cumulative calls', async () => {

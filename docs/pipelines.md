@@ -1,54 +1,58 @@
-# Retain、召回与固定在线管线（开发状态）
+# 原子事实 Retain、固定模板与在线召回
 
-本页对应已编写的[RetainWorker](../src/memory/retain.ts)、[事实校验](../src/memory/facts.ts)、[RecallEngine](../src/memory/recall.ts)和[OnlinePipeline](../src/runtime/online.ts)。均只有源码回读与 mock 测试源码，**没有执行构建/测试，也没有挂载入口**。
+对应 [RetainWorker](../src/memory/retain.ts)、[FactStore](../src/memory/fact-store.ts)、[事实校验](../src/memory/facts.ts)、[索引提取](../src/memory/fact-index.ts)、[固定模板](../src/memory/derived.ts)、[RecallEngine](../src/memory/recall.ts) 与 [OnlinePipeline](../src/runtime/online.ts)。本页是当前契约，执行结果见[验证记录](verification.md)。默认禁用；本次不安装当前 profile、不调用真实模型或 QQ。
 
-## Retain
+## 存储边界
 
-- 一个已领取的消息/成功分段任务使用原入站快照的 retain 槽位；不创建 Agent，不改用 reflect/reply 或前端会话模型。
-- 先把原始证据经 BankCoordinator 写入 knowledge 并激活，再抽取。用户第一人称仍是 world 报告；只有可靠成功的机器人分段是 experience。
-- 原始与事实版本采用固定 task-based operation identity。已校验 facts 先存 checkpoint，知识写失败重试不重新抽取；下游 derived dirty hook 必须持久成功，任务才可 done。
-- schema/语义失败最多一次同 retain 格式修复；每次 dispatch 前持久预留调用及累计 token，旧租约、遗忘、停止信号和输入身份在异步边界复查。
-- quote 必须为原文精确非空子串。QQ 实体只能用宿主已知作者/明确协议 @ 的数字 ID，不把昵称合并到 QQ；不确定标签按消息/分段及来源代次生成宿主键，不自动跨消息、跨群合并。
-- 单条原文不提供独立交叉验证，不能自称 corroborated。多来源佐证应由后续派生器按宿主去重计数。
-- 可核验严格 YYYY-MM-DD 及今天/昨天/明天（原消息事件时间＋快照 IANA 时区），允许 pre-1970 事件时间。接收/创建时间仍非负，不能拿它替代事实事件时间。
-- 不支持/有歧义的表达保留原文、不编造时间；机器人经验没有可靠发送时刻时不假用用户时间。DST 不存在/重复午夜不随意选择。
+- 长期知识库只保存一个命题一条的原子事实，不再单独写入用户消息原文、机器人回复全文或混合多个命题的综合摘要。
+- 原始消息、回复、已确认分段及任务仍保存在插件控制库用于在线上下文、证据关联、重试、授权和遗忘。既有日志策略不因本次变更改变。
+- 原始证据在 `support/opposition` 中使用 `{evidenceId:null,quote:完整原文}`；宿主内部保留原消息/分段身份、作者、来源代次及时间。事实引用使用 `{evidenceId:事实ID,quote:该固定版本完整summary}`，版本号由宿主记录。
+- 临时待回复消息主题索引不是长期记忆库：保留既有按群/私聊的临时向量主题索引与清理机制。
+- 用户自行删除旧数据。本次不自动迁移、清库或批量重提取历史消息。
 
-以上仅保证来源、格式和引文约束，**不等于自动证明自然语言事实/关系为真**；内容可能是用户报告、争议或推断。原始引文始终保留供复核。
+## 提取与索引
 
-## 召回
+1. 原入站快照 retain 槽位读取单条消息，或已确认发送成功的机器人分段；不创建 Agent、不提供工具、不切换其他模型槽位。
+2. 宿主先冻结证据身份及时间基准到 checkpoint。有可靠发言时间时使用该时间；缺少时采样系统当前时间，标记 `system`。机器人没有可靠发送时刻时也使用独立系统补全，不借用用户发言时间。重试、修复和模板刷新不得重新采样相对时间基准。
+3. 按[完整提示词](../src/memory/retain-prompt.ts)输出严格 JSON 数组：`summary/confidence/inferred/timeliness/support/opposition`，最多32项。空数组直接完成任务，不创建知识库、不写知识文档、不触发模板刷新。
+4. 一个对象只表达一个命题，保留时间、主体、否定、条件、计划及不确定性。同一句原话可以支持多个命题，所有引用保持完整原文，不为拆分截断。
+5. 明示事实 `inferred=false`；语境推断情绪 `inferred=true`。用户自述和由此推断的情绪都可用 `confidence=reported`。可信度和推断标记独立；单次抱怨不得扩大成长期偏好或人格。
+6. 独立索引调用只生成实体、关系、事件时间，不允许改写命题或证据。QQ身份仅限宿主作者和协议明确 @；昵称保持消息/分段/来源代次限定的 uncertain 键。作者不自动等于命题主体。
+7. 时间索引只核验严格 YYYY-MM-DD 和今天/昨天/明天（冻结的时间基准＋快照 IANA 时区）；其他表达保持歧义。发言/补全时间不自动成为事件时间；计划不能转成已发生事实。DST不存在/重复午夜不随意断言。
 
-模型只能输出文本查询、实体候选和有界时间范围，不能选择 bank/文档或扩大 scope。RecallEngine 不调用任何聊天模型：
+校验保证结构、来源及完整引文，不证明自然语言命题或关系必然为真。语义原子性、等价和冲突判断仍依赖 retain 模型质量。
 
-1. 建立实时 scope、过滤完整授权 metadata 集合，再读取本地正文/实体/时间字段。
-2. 最多100个 corpus 文档时走公开 `readAuthorizedDocuments`；更大 corpus 对**完整授权集合**的本地 text 索引做 hash 校验后词法排序，再公开读取最多100个选中项。不以任意前100条代替完整候选。
-3. 实体路径只处理授权记录的精确实体键及有界共现一跳；时间路径只用核验的 eventStart/eventEnd，未知时间不冒充 createdAt。
-4. 词法/实体/时间是独立 RRF 票；按 memoryId＋version 去重，不把同一个 hybrid 列表伪造为多个语义路径。
-5. 正文通过当前 doc/header/hash/version/provenance 检查，完整异步边界重新授权。空集合零知识调用，不用 undefined docIds 搜全库。
-6. 模型证据 payload（正文、元数据、完整闭包）按 UTF-8 bytes 保守计入最多4096的默认预算。可返回标明精确起止位置的 quote snippet，或整项省略；不把截断内容伪称全文。
+## 时效
 
-当前标记明确为 local-lexical，不宣称 native Hindsight/semantic 等价。保护边界：corpus最多20k、完整本地扫描最多64Mi UTF-16字符；超限或大 corpus 缺完整本地索引会失败/降级，不偷偷漏扫或扩大授权。持久索引容量、重建和真实性能仍待运行验收。
+`timeliness` 仅为 `ultra-short-lived`、`short-lived`、`long-lived`、`permanent-effect`。判断完整命题是否仅因时间流逝失效，不按天气/工作/情绪类别机械选值。
 
-## 在线固定阶段图
+- 明确日期、今天/昨天/这次、期限或情境限定的记录可为 `permanent-effect`，不表示状态持续至今或客观证实。
+- 保留原始时间、条件和情境范围；期限结束不推翻当时的计划、状态或预测记录，也不证明计划执行或后续状态。
+- 本次不设置自动TTL、过期天数或自动删除。`lastObservedAt`、版本更新时间与事实事件时间分别管理。
 
-- 当前完整规范化消息与授权近期窗口先进入 router；chat 直接 reply，recall 走规划/检索/整理，reflect 最多3轮（含首次），每轮规划和整理仍调用 recall 槽位。
-- reflect 只给可核查的摘要、引用及缺证问题，不输出隐藏思维链，也不直接转发为 QQ 回复。
-- router 质量失败降级 recall；规划失败使用当前消息的有界字面查询；整理/reflect 质量失败保留合法原始证据。权限、版本、成员、存储/所有权失败不是普通质量降级。
-- 所有模型输入先把来源闭包加入持久 ReplyJob。引用列表只是输出引用，不能缩小全部已输入来源；已有近期机器人文本也继承完整依赖。
-- 一个共享 CallBudget 覆盖所有阶段及修复，保留 reply 调用、估算 token 和时间；更紧的阶段 deadline 不新建/重置累计预算。摘要先规范化/去重引用，实际序列化 synthesis 最多8192字节，再按完整 final framing＋证据＋摘要上界预留，不能只看字符数而漏算 JSON 转义。
-- 完整 stop 的纯文本 reply 才能进入 Outbox。超时、max-tokens、不完整和虚假规范引用不发送半成品，也不自动换另一模型。当前消息不通过截断冒充容纳成功。
-- 同 job 调用 single-flight；已 generating/prepared/terminal 的 job 不自动重放。实际入队到执行的整个在线时限包含排队。
+## 同批与跨消息归并
 
-## 摘要新鲜度与安全有效性
+- 候选限定同 bank（bot/人格）下精确 `group:群ID` 或 `private:私聊ID`，不跨群、不跨私聊、不因共享可见配置扩大归并范围。来源代次、授权和遗忘检查保持不变。
+- 本批等价事实可用一组输入序号合并；每个输入恰好处理一次。跨消息比较现有合法事实，等价合并证据、更新观察时间；不相关事实分别入库。
+- 同主体同属性在不同时间的状态分别保留，不自动构成冲突。只有同一适用范围的相反证据才为冲突，明确更正才按更正更新；不因证据较新认定其必真。
+- 模型只能指定候选序号及关系，不能选择来源、库、存储ID或路由。宿主决定稳定ID、写入操作身份及版本。
+- 所有实际模型输入来源累计到任务及输出闭包，引用列表不能缩小依赖。即使某候选最终判为不相关，它作为实际模型输入仍属于来源依赖；这是现有来源控制契约。
+- 相同原始引文只渲染一次，但宿主保留各原始记录身份。重复原文、同作者重复报告、机器人复述和事实引用不增加独立世界佐证。
+- 合并后完整引文超过单条正文容量时，不截断：新增事实，以旧事实ID及固定版本完整summary代替展开旧证据。旧事实保留有效依赖身份，标记 `referenceOnly`，不作为独立最新候选直接召回；新事实的来源闭包继续包含全部旧来源。
+- checkpoint先于知识写入；知识写失败复用已保存结果，不重复提取或归并。发布使用bank/active-version CAS，冲突有限重算，未发布候选进入维护清理。在线读者未结束时让出发布，不占提交屏障等待。
 
-- `MemoryVersion.freshness` 为 `fresh` / `pending_refresh`，只表达摘要覆盖情况，不授予读取权限。对应 scope/template 的 `dirtyRevision > memory.coveredRevision` 时为待刷新；有覆盖记录时由持久修订推导，避免字段与刷新队列漂移。
-- 普通新事实只将该 scope 的 active observation/mental-model 标为 `pending_refresh`，保留旧正文、有效版本及可读性；原阈值、防抖、checkpoint/CAS 和重试机制仍负责刷新。刷新失败不禁用旧摘要，任务达到 dead-letter 后仍需管理员显式重试，不承诺无限自动重试。
-- `stale` 保留为硬失效标记；撤权、遗忘、删除、来源代次、配置、成员身份、owner、deadline 与精确 active-version 检查不放宽。待刷新不能覆盖这些检查。旧库缺少 freshness 字段可读取并按覆盖修订补齐，但既有 `stale=true` 不会被自动清除或冒认为软失效。
-- 近期助手历史与召回证据向在线阶段传递 freshness，每个阶段重新观察其完整依赖的新鲜度。最终系统提示明确待刷新摘要不能当作最新结论，新原始陈述与矛盾须保留；这不是自然语言真实性保证。
-- 为保护已读取旧版本的在线回复，派生版本替换在同一个提交事务内避让同 bank、未到 deadline 的 pending/generating/prepared/sending 回复，包括读取后尚未 track 依赖的窗口。保存好的候选以 `DispatchDeferred` 让出，不占用提交屏障等待、不消耗失败重试额度；读者结束后复用 checkpoint 与已结算知识写，若事实变化则走原 CAS 重算。
-- 这是短期推迟发布的版本固定方式，不是开放 superseded 版本读取。新摘要切换仍然原子进行，过期排队回复不会永久阻止发布；持续在线压力可能延迟刷新发布。未增加失败自动重发或 QQ 兜底提示。
+## 固定模板与新鲜度
 
-## 生命周期与待接入事项
+- `observation/preferences/relationships/unfinished-tasks` 由宿主指定，输出原子数组，不生成独立大摘要文档。
+- 模板读取合法基础事实的固定版本引用，不把旧综合摘要或仅依赖其他模板的事实反复派生。等价事实共享逻辑条目和模板关联，不复制相同知识文档，也不产生自引用。
+- retain 的 `dirtyRecorded` 与会话四模板修订同事务提交。沿用阈值、防抖、最长等待、原快照路由与任务累计预算；模板无相关事实返回 `[]`，退出该模板关联但保留共享基础事实。
+- `freshness=fresh/pending_refresh` 只表达模板覆盖情况；任一关联模板仍dirty时保持待刷新，不授予读取权限，不覆盖hard `stale`/tombstone/来源代次检查。
+- 遗忘先持久删除日志阻断并擦除本地敏感字段，再刷新仍有效的独立事实。按用户决定，不重新提取旧消息，不自动恢复已失效合并事实。
 
-组合层必须把同一个停止信号放进模型阶段和 Outbox.authorizeReply 的 `validateLive`，不能仅中断在线函数却让发送器继续提交。每段仍须 forced membership＋共享提交屏障，已提交网络不可撤回。
+## 召回与在线回复
 
-[派生、worker/限流、生命周期组合和维护批次](runtime-lifecycle.md)已补充源码，统一信号与停止资源清理也有未执行回归。仍待 Host 入口/配置观察实际绑定、真实持久域与知识兼容证明、向量修复适配、构建及隔离安装。RetainWorker 不自建 timer 或领取循环，不能据这些类存在宣称后台服务已经启动。
+- RecallEngine不调用聊天模型；先实时授权完整元数据集合，再通过公开知识API读取选中正文。空集合零知识调用，不用 undefined docIds 搜全库。
+- 词法、实体、时间独立RRF票；按事实ID＋版本去重。时间仅用核验事件区间，不用createdAt代替。referenceOnly旧事实仅作为有效来源依赖保留，不单独作为最新检索结果。
+- 正文通过doc/header/hash/version/provenance检查；异步边界重授权。大语料沿用完整授权本地词法扫描与容量限制，不宣称native semantic等价。
+- 在线证据包含时效、推断、可信度及固定事实引用；有界片段明确标明位置，不冒充完整证据。模型提示明确历史记录不等于当前状态，事实引用不是独立佐证。
+- 在线router/recall/reflect/reply阶段、累计预算、Outbox确认成功和unknown不重发约束不变。生命周期和来源撤权见[运行时生命周期](runtime-lifecycle.md)与[银行协调](bank-coordination.md)。

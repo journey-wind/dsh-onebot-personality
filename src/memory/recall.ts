@@ -34,6 +34,10 @@ export interface RecallEvidence {
   readonly contentHash: string;
   readonly eventStart?: number;
   readonly eventEnd?: number;
+  readonly timeliness?: NonNullable<MemoryVersion['fact']>['timeliness'];
+  readonly inferred?: boolean;
+  readonly confidence?: NonNullable<MemoryVersion['fact']>['confidence'];
+  readonly factReferences?: readonly { readonly memoryId: string; readonly version: number; readonly summary: string }[];
   readonly snippet?: { readonly start: number; readonly end: number; readonly totalChars: number };
 }
 export interface RecallResult {
@@ -252,7 +256,8 @@ export class RecallEngine {
     // A caller may reuse a narrower host scope, but cannot borrow another requester's/target's scope.
     if (fingerprint(context(scope)) !== fingerprint(context(fresh)) || scope.allowedSources.some(ref => !fresh.allowedSources
       .some(other => other.sourceId === ref.sourceId && other.sourceEpoch === ref.sourceEpoch))) return fail('recall-scope-mismatch');
-    const memories = this.policy.candidates(scope);
+    const catalog = this.policy.candidates(scope);
+    const memories = catalog.filter(memory => !memory.referenceOnly);
     if (memories.length > MAX_CORPUS) return fail('recall-corpus-budget');
     const ids = memories.map(memory => memory.docId ?? fail('recall-document-missing'));
     const state = this.repository.read();
@@ -350,7 +355,7 @@ export class RecallEngine {
       const memory = item.memory;
       const document = byDoc.get(memory.docId!);
       if (!document) return fail('recall-document-missing');
-      const provenance = closureFor(memory, memories);
+      const provenance = closureFor(memory, catalog);
       // Whole evidence items or explicitly marked exact quote windows; never truncate current input.
       let maximum = Math.min(MAX_SNIPPET_CHARS, document.text.length);
       while (maximum > 0) {
@@ -363,17 +368,25 @@ export class RecallEngine {
           docId: document.docId, kind: memory.kind,
           freshness: this.repository.read().memories[key(memory)]!.freshness,
           text: window.text, provenance, score: item.score,
+          ...(this.repository.read().memories[key(memory)]!.fact ? {
+            timeliness: this.repository.read().memories[key(memory)]!.fact!.timeliness,
+            confidence: this.repository.read().memories[key(memory)]!.fact!.confidence,
+            inferred: this.repository.read().memories[key(memory)]!.fact!.inferred,
+            factReferences: (this.repository.read().memories[key(memory)]!.evidence ?? []).flatMap(e => e.factRef ? [{
+              memoryId: e.factRef.memoryId, version: e.factRef.version, summary: e.quote,
+            }] : []),
+          } : {}),
           lanes: [...item.lanes], contentHash: memory.contentHash,
           ...(verifiedInterval(memory) ? {
             ...(memory.eventStart === undefined ? {} : { eventStart: memory.eventStart }),
             ...(memory.eventEnd === undefined ? {} : { eventEnd: memory.eventEnd }),
           } : {}), ...(snippet ? { snippet } : {}) };
-        if (tokenCost(modelPayload([...evidence, candidate], memories)) <= tokenBudget) { evidence.push(candidate); break; }
+        if (tokenCost(modelPayload([...evidence, candidate], catalog)) <= tokenBudget) { evidence.push(candidate); break; }
         if (maximum <= 64) break;
         maximum = Math.max(64, Math.floor(maximum / 2));
       }
     }
-    const payload = modelPayload(evidence, memories);
+    const payload = modelPayload(evidence, catalog);
     check(); // Hard-invalid evidence never crosses the return boundary; pending_refresh remains readable.
     this.policy.authorizeDocuments(scope, selectedIds, documents);
     return freezeDeep({ ...payload, scope, mode: 'local-lexical', estimatedTokens: tokenCost(payload), tokenBudget, candidateCount: pool.length });

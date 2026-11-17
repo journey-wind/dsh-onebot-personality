@@ -91,6 +91,7 @@ function metadataCopy(memory: MemoryVersion): MemoryVersion {
     provenance: projectClosure(memory.provenance), contentHash: memory.contentHash, writeIntentId: memory.writeIntentId,
     state: memory.state, vectorState: memory.vectorState, active: memory.active, tombstoned: memory.tombstoned,
     stale: memory.stale, freshness: memory.freshness, createdAt: memory.createdAt, entities: [...memory.entities],
+    ...(memory.referenceOnly === undefined ? {} : { referenceOnly: memory.referenceOnly }),
     ...(memory.docId === undefined ? {} : { docId: memory.docId }),
     ...(memory.eventStart === undefined ? {} : { eventStart: memory.eventStart }),
     ...(memory.eventEnd === undefined ? {} : { eventEnd: memory.eventEnd }),

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evidenceQQIds, renderFact, validateFacts } from '../src/memory/facts.js';
+import { evidenceQQIds, renderFact, validateAtomicFacts, validateFacts } from '../src/memory/facts.js';
+import { RETAIN_SYSTEM } from '../src/memory/retain-prompt.js';
 import type { FactEvidence } from '../src/memory/facts.js';
 import type { ExtractedFact } from '../src/storage/model.js';
 import { runtimeFixture } from './helpers/runtime.js';
@@ -14,6 +15,150 @@ function fact(overrides: Partial<ExtractedFact> = {}): ExtractedFact {
     eventTime: { expression: '', precision: 'unknown', ambiguous: true }, entities: [], relations: [], ...overrides };
 }
 const parse = (value: unknown, context = evidence) => validateFacts({ facts: [value] }, context);
+const atomicEvidence: FactEvidence = { ...evidence, evidenceId: 'original-1', author: 'qq:200',
+  observedAt: Date.parse('2026-11-04T01:00:00Z'), timeSource: 'message' };
+function atomic(overrides: Record<string, unknown> = {}) {
+  return { summary: '用户报告喜欢茶', confidence: 'reported', inferred: false, timeliness: 'long-lived',
+    support: [{ evidenceId: 'original-1', quote: evidence.text }], opposition: [], ...overrides };
+}
+const parseAtomic = (value: unknown, items: readonly FactEvidence[] = [atomicEvidence]) => validateAtomicFacts(value, items);
+
+test('new model contract is a strict array with exactly six required properties', () => {
+  assert.deepEqual(parseAtomic([]), []);
+  for (const value of [{ facts: [atomic()] }, atomic(), [fact()],
+    [atomic({ sourceId: 'fake' })], [atomic({ entities: [] })], [atomic({ inferred: 'true' })],
+    [atomic({ timeliness: 'forever' })], Array.from({ length: 33 }, () => atomic())]) assert.throws(() => parseAtomic(value));
+  for (const key of ['summary', 'confidence', 'inferred', 'timeliness', 'support', 'opposition']) {
+    const value: Record<string, unknown> = atomic(); delete value[key];
+    assert.throws(() => parseAtomic([value]));
+  }
+  assert.throws(() => validateFacts({ facts: [atomic()] }, atomicEvidence));
+  assert.throws(() => parseAtomic([atomic({ support: [] })]));
+  assert.throws(() => parseAtomic([atomic({ summary: 'x'.repeat(8193) })]));
+  for (const summary of [' ', '\u0000', '\ud800']) assert.throws(() => parseAtomic([atomic({ summary })]));
+});
+
+test('normalization retains full citations, independent inference, timeliness and no guessed subject/indexes', () => {
+  const summaries = ['用户昨天和小林喝茶', '用户在昨天喝茶的情境中感到遗憾（推断）'];
+  const result = parseAtomic(summaries.map((summary, index) => atomic({ summary, inferred: index === 1, timeliness: 'permanent-effect' })));
+  assert.equal(result.length, 2);
+  assert.equal(result[1]!.confidence, 'reported'); assert.equal(result[1]!.inferred, true);
+  for (const [index, value] of result.entries()) {
+    assert.equal(value.content, summaries[index]); assert.equal(value.quote, evidence.text);
+    assert.equal(value.timeliness, 'permanent-effect');
+    assert.deepEqual(value.entities, []); assert.deepEqual(value.relations, []);
+    assert.deepEqual(value.eventTime, { expression: '', precision: 'unknown', ambiguous: true });
+  }
+  assert.deepEqual(validateFacts({ facts: result }, [atomicEvidence]), result);
+  assert.equal(parseAtomic([atomic(), atomic()]).length, 1);
+  for (const timeliness of ['ultra-short-lived', 'short-lived', 'long-lived', 'permanent-effect']) {
+    assert.equal(parseAtomic([atomic({ timeliness })])[0]!.timeliness, timeliness);
+  }
+  assert.equal(parseAtomic([atomic({ confidence: 'inferred', inferred: false })])[0]!.inferred, false);
+});
+
+test('citations must copy complete original text or original quote with exact stable IDs', () => {
+  for (const support of [[{ evidenceId: 'original-1', quote: '我喜欢茶' }],
+    [{ evidenceId: '200', quote: evidence.text }], [{ evidenceId: null, quote: evidence.text }],
+    [{ evidenceId: 'original-1', quote: evidence.text, extra: true }]]) {
+    assert.throws(() => parseAtomic([atomic({ support })]));
+  }
+  const original = { ...atomicEvidence, text: 'rendered envelope', quote: '完整原始引文。' };
+  assert.equal(parseAtomic([atomic({ support: [{ evidenceId: 'original-1', quote: original.quote }] })], [original])[0]!.quote, original.quote);
+  const long = { ...atomicEvidence, text: '茶'.repeat(65536) };
+  assert.equal(parseAtomic([atomic({ support: [{ evidenceId: 'original-1', quote: long.text }] })], [long])[0]!.quote.length, 65536);
+  assert.throws(() => parseAtomic([atomic({ support: [{ evidenceId: 'original-1', quote: long.text + '茶' }] })], [{ ...long, text: long.text + '茶' }]));
+  assert.throws(() => parseAtomic([atomic()], [atomicEvidence, atomicEvidence]));
+  const normalized = parseAtomic([atomic()])[0]!;
+  assert.throws(() => validateFacts({ facts: [{ ...normalized, quote: '我喜欢茶' }] }, atomicEvidence));
+  assert.throws(() => validateFacts({ facts: [{ ...normalized, timeliness: undefined }] }, atomicEvidence));
+});
+
+test('null citations match missing IDs by complete quote and preserve repeated original identities', () => {
+  const { evidenceId: _id, ...missing } = atomicEvidence;
+  const value = atomic({ support: [{ evidenceId: null, quote: evidence.text }] });
+  assert.equal(parseAtomic([value], [missing])[0]!.support![0]!.evidenceId, null);
+  assert.equal(parseAtomic([value], [missing, { ...missing, entityScope: 'other', author: 'qq:300' }]).length, 1);
+  assert.throws(() => parseAtomic([{ ...value, confidence: 'corroborated' }], [missing, { ...missing, entityScope: 'other', author: 'qq:300' }]));
+  assert.throws(() => parseAtomic([value], [{ ...missing, text: '不同的完整原文。' }]));
+  assert.throws(() => parseAtomic([atomic({ support: [{ evidenceId: 'null', quote: evidence.text }] })], [missing]));
+});
+
+test('corroboration requires distinct human authors, original items and nonduplicate full quotes', () => {
+  const other = { ...atomicEvidence, evidenceId: 'original-2', author: 'qq:300', entityScope: 'message-2', text: '我也确认用户喜欢茶。' };
+  const value = atomic({ confidence: 'corroborated', support: [
+    { evidenceId: atomicEvidence.evidenceId, quote: atomicEvidence.text }, { evidenceId: other.evidenceId, quote: other.text },
+  ] });
+  assert.equal(parseAtomic([value], [atomicEvidence, other])[0]!.confidence, 'corroborated');
+  const { author: _author, ...missingAuthor } = other;
+  for (const second of [{ ...other, author: 'qq:200' }, missingAuthor,
+    { ...other, entityScope: atomicEvidence.entityScope }, { ...other, timeSource: 'send' as const },
+    { ...other, isFactReference: true }]) {
+    assert.throws(() => parseAtomic([value], [atomicEvidence, second]));
+  }
+  const copied = { ...other, text: atomicEvidence.text };
+  assert.throws(() => parseAtomic([atomic({ confidence: 'corroborated', support: [
+    { evidenceId: atomicEvidence.evidenceId, quote: atomicEvidence.text }, { evidenceId: copied.evidenceId, quote: copied.text },
+  ] })], [atomicEvidence, copied]));
+  assert.throws(() => parseAtomic([atomic({ confidence: 'corroborated', support: Array.from({ length: 2 }, () => atomic().support[0]) })]));
+});
+
+test('all matching raw identities participate in independent-pair checks regardless of input order', () => {
+  const first = { ...atomicEvidence, evidenceId: null, author: 'qq:200' };
+  const repeated = { ...first, author: 'qq:300', entityScope: 'another-original' };
+  const other = { ...first, entityScope: 'third-original', text: '独立的另一条完整报告。' };
+  const value = atomic({ confidence: 'corroborated', support: [
+    { evidenceId: null, quote: first.text }, { evidenceId: null, quote: other.text },
+  ] });
+  assert.equal(parseAtomic([value], [first, repeated, other])[0]!.confidence, 'corroborated');
+  assert.equal(parseAtomic([value], [repeated, first, other])[0]!.confidence, 'corroborated');
+  assert.throws(() => parseAtomic([value], [first, { ...repeated, isFactReference: true }, other]));
+});
+
+test('opposition is preserved and rendered, disputed requires actual cited opposition', () => {
+  const other = { ...atomicEvidence, evidenceId: 'opposing-1', entityScope: 'message-2', text: '用户说自己不喜欢茶。' };
+  const opposition = [{ evidenceId: other.evidenceId, quote: other.text }];
+  assert.throws(() => parseAtomic([atomic({ confidence: 'disputed' })]));
+  assert.throws(() => parseAtomic([atomic({ opposition: atomic().support })]));
+  for (const confidence of ['reported', 'disputed']) {
+    const normalized = parseAtomic([atomic({ confidence, opposition })], [atomicEvidence, other])[0]!;
+    assert.deepEqual(normalized.opposition, opposition);
+    assert.match(renderFact(normalized), /反证 \[opposing-1\]：用户说自己不喜欢茶。/);
+    assert.match(renderFact(normalized), /时效：long-lived/);
+  }
+});
+
+test('raw citation rendering omits IDs and duplicate quotes without changing stored citations', () => {
+  const raw = { ...atomicEvidence, evidenceId: null };
+  const citation = { evidenceId: null, quote: raw.text };
+  const normalized = parseAtomic([atomic({ support: [citation, citation] })], [raw])[0]!;
+  const rendered = renderFact(normalized);
+  assert.equal(rendered.split(raw.text).length - 1, 1);
+  assert.ok(rendered.includes(`支持：${raw.text}`));
+  assert.ok(!rendered.includes('[null]')); assert.ok(!rendered.includes('原文引文：'));
+  assert.equal(normalized.support!.length, 2);
+  const long = { ...raw, text: '茶'.repeat(65536) };
+  const longFact = parseAtomic([atomic({ support: [{ evidenceId: null, quote: long.text }] })], [long])[0]!;
+  assert.ok(renderFact(longFact).length < 131072);
+});
+
+test('host fixed clock metadata never becomes an event timestamp or drifts during validation', () => {
+  const { eventTimeMs: _eventTime, ...withoutEventTime } = atomicEvidence;
+  const context = { ...withoutEventTime, timeSource: 'system' as const, observedAt: 123456789 };
+  const first = parseAtomic([atomic()], [context]);
+  assert.deepEqual(parseAtomic([atomic()], [context]), first);
+  assert.equal(first[0]!.eventTime.start, undefined);
+});
+
+test('shared retain prompt preserves complete semantic rules and fixed-host-time policy', () => {
+  for (const section of ['一、事实拆分与推断', '二、证据与可信度', '三、时效处理', '四、输出格式',
+    '从用户自述中推断出的情绪同样使用 confidence:"reported"', '完整原始 message 作为 quote',
+    '使用宿主提供的系统当前时间补全', '每个对象只表达一个可独立判断真假的命题',
+    '11. 以上时间处理不得改变证据', '不因证据较新就删除仍然成立的历史事实', 'inferred与confidence独立',
+    '原始证据 evidenceId=null', 'quote=该固定版本完整 summary', '不把事实引用当独立佐证']) {
+    assert.ok(RETAIN_SYSTEM.includes(section), section);
+  }
+});
 
 test('strict extraction shape rejects host provenance/class and limits the number of facts', () => {
   assert.throws(() => validateFacts({ facts: [], sourceId: 'fake' }, evidence));
@@ -23,11 +168,12 @@ test('strict extraction shape rejects host provenance/class and limits the numbe
   assert.throws(() => parse({ ...fact(), eventTime: { expression: '', precision: 'unknown', ambiguous: true, invented: true } }));
 });
 
-test('quotes are exact original substrings and control/bounds/inferred consistency are checked', () => {
+test('legacy quotes are exact original substrings and control/bounds are checked', () => {
   for (const invalid of [fact({ quote: '我讨厌茶' }), fact({ content: '\u0000secret' }), fact({ content: ' ' }),
-    fact({ content: 'a'.repeat(8193) }), fact({ confidence: 'inferred', inferred: false }),
-    fact({ confidence: 'reported', inferred: true }), fact({ content: '\ud800' })]) assert.throws(() => parse(invalid));
+    fact({ content: 'a'.repeat(8193) }),
+    fact({ content: '\ud800' })]) assert.throws(() => parse(invalid));
   assert.equal(parse(fact({ confidence: 'inferred', inferred: true }))[0]!.inferred, true);
+  assert.equal(parse(fact({ confidence: 'reported', inferred: true }))[0]!.inferred, true);
 });
 
 test('single independent evidence cannot claim corroboration even with repeated facts or quotes', () => {

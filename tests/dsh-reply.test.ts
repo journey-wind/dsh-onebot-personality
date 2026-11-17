@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
+import type { Message } from '@deepseek-ai/cordis';
 import type { Agent, AgentHandle, CreateAgentOptions, ResumeAgentOptions } from '@deepseek-ai/dsh-agent';
 import {
   createAssistantMessage, createToolResultMessage, createUserMessage, MessageId, ToolCallId,
@@ -584,6 +585,42 @@ test('DSH stream captures original provider diagnostics with reply context befor
   assert.ok(!nonStackFields.includes('DSH_PRIVATE'));
   assert.ok(!nonStackFields.includes('Find the answer'));
 });
+
+test('DSH response logger records only one final model text per turn through the existing exporter', async t => {
+  const output = ' Final result.\n原始正文 %s ';
+  const f = await generatorFixture(output, { titleDuringReply: true }); t.after(f.cleanup);
+  const rows: Message[] = [];
+  f.ctx.logger.exporter({ export: message => { rows.push(message); } });
+  assert.equal(await f.run(), output);
+  assert.equal(await f.run(), output);
+  const responses = rows.filter(row => row.name === 'onebot-personality:reply');
+  assert.equal(responses.length, 2);
+  assert.deepEqual(responses.map(row => ({ type: row.type, args: row.args })), [
+    { type: 'info', args: [output] }, { type: 'info', args: [output] },
+  ]);
+  assert.equal(f.counts().dispatchCount, 4);
+});
+
+test('DSH response logger failure does not alter the returned reply, checkpoint or model calls', async t => {
+  const f = await generatorFixture(); t.after(f.cleanup);
+  f.ctx.logger.exporter({ export: message => {
+    if (message.name === 'onebot-personality:reply') throw new Error('response logger failed');
+  } });
+  assert.equal(await f.run(), 'Final result.');
+  assert.equal(f.counts().dispatchCount, 2);
+  assert.ok(f.counts().completed! > 0);
+  assert.equal(f.guardCount(), 0);
+});
+
+for (const failure of [{ omitPersistedTurnEnd: true }, { providerError: new Error('mock provider failed') }] as const) {
+  test(`DSH rejected output has no response log: ${Object.keys(failure)[0]}`, async t => {
+    const f = await generatorFixture('not a completed reply', failure); t.after(f.cleanup);
+    const rows: Message[] = [];
+    f.ctx.logger.exporter({ export: message => { rows.push(message); } });
+    await assert.rejects(f.run());
+    assert.deepEqual(rows.filter(row => row.name === 'onebot-personality:reply'), []);
+  });
+}
 
 test('installed reply host looks up and reuses the same Agent for consecutive turns', async t => {
   const f = await generatorFixture(); t.after(f.cleanup);

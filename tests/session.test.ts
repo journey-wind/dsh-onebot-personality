@@ -5,6 +5,7 @@ import type { OneBotClientOptions, ReadyIdentity, SendOutcome } from '../src/one
 import { RuntimeSession } from '../src/runtime/session.js';
 import { ProviderQuota } from '../src/runtime/quota.js';
 import type { ErrorReporter } from '../src/runtime/error-log.js';
+import type { ResponseReporter } from '../src/runtime/response-log.js';
 import { parseConfig } from '../src/config.js';
 import type { CurrentConfiguration } from '../src/runtime/configuration.js';
 import type { RuntimeTransport } from '../src/runtime/session.js';
@@ -62,20 +63,26 @@ class Transport implements RuntimeTransport {
   }
 }
 class Knowledge extends InMemoryKnowledge { closed = 0; close() { this.closed++; } }
-async function fixture(input: Record<string, unknown> = {}, inlineWatch = false, providerQuota?: ProviderQuota, reportError?: ErrorReporter) {
+async function fixture(input: Record<string, unknown> = {}, inlineWatch = false, providerQuota?: ProviderQuota, reportError?: ErrorReporter, reportResponse?: ResponseReporter) {
   const f = await runtimeFixture(input);
   let current = f.current; let scopeLive = true;
   const scheduler = new Scheduler(f); const external = new AbortController(); const knowledge = new Knowledge();
   let transport: Transport | undefined; let notify: (() => void) | undefined; let unwatch = 0;
-  let llmClosed = 0; const calls: string[] = []; let output = 'hello';
+  let llmClosed = 0; const calls: string[] = []; let output = 'hello'; let retainFacts = false;
   let onModel: ((model: string) => void | Promise<void>) | undefined;
   const llm: Pick<LlmRuntime, 'prepareCall'> & { close(): void } = {
     close() { llmClosed++; },
     prepareCall: async config => ({ config, context: { contextWindow: 1_000_000 }, adapterDefaults: {},
       retryPolicy: { mode: 'normal', maxRetries: 0, retryableCodes: [], initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 },
-      stream: async function* (): AsyncIterable<StreamChunk> {
+      stream: async function* (options): AsyncIterable<StreamChunk> {
         calls.push(config.model); await onModel?.(config.model);
-        const text = config.model === 'router' ? '{"mode":"chat"}' : config.model === 'retain' ? '{"facts":[]}' : output;
+        const messages = options.messages as unknown as { content: { text: string }[] }[];
+        const payload = JSON.parse(messages[0]!.content[0]!.text); const input = payload.task ?? payload;
+        const retainOutput = !retainFacts ? [] : input.facts ? { indexes: input.facts.map((_: unknown, index: number) => ({ index,
+          eventTime: { expression: '', precision: 'unknown', ambiguous: true }, entities: [], relations: [] })) }
+          : [{ summary: '用户报告一条普通陈述', confidence: 'reported', inferred: false, timeliness: 'long-lived',
+            support: [{ evidenceId: null, quote: input.evidence[0].message }], opposition: [] }];
+        const text = config.model === 'router' ? '{"mode":"chat"}' : config.model === 'retain' ? JSON.stringify(retainOutput) : output;
         yield { type: 'text-delta', index: 0, text }; yield { type: 'block-end', index: 0, block: { type: 'text', text } };
         yield { type: 'finish', reason: { kind: 'stop' } };
       },
@@ -83,6 +90,7 @@ async function fixture(input: Record<string, unknown> = {}, inlineWatch = false,
   };
   const session = new RuntimeSession(f.repository, llm, knowledge, { readConfiguration: () => current, isScopeLive: () => scopeLive, ...(providerQuota ? { providerQuota } : {}),
     ...(reportError ? { reportError } : {}),
+    ...(reportResponse ? { reportResponse } : {}),
     watchConfiguration: callback => { notify = callback; if (inlineWatch) callback(); return () => { unwatch++; }; }, signal: external.signal,
     resolveRoutes: async (config, persona, signal) => {
       const { inheritRoute } = await import('../src/llm/routes.js'); signal.throwIfAborted();
@@ -97,6 +105,7 @@ async function fixture(input: Record<string, unknown> = {}, inlineWatch = false,
     setCurrent(value: CurrentConfiguration) { current = value; },
     replaceSilently() { current = { config: structuredClone(current.config), revision: current.revision }; },
     invalidateScope() { scopeLive = false; },
+    enableRetainFacts() { retainFacts = true; },
     setOutput(value: string) { output = value; }, setModelHook(value: typeof onModel) { onModel = value; },
     notify() { assert.ok(notify); notify(); },
     get unwatch() { return unwatch; }, get llmClosed() { return llmClosed; } };
@@ -121,6 +130,19 @@ test('owned session connects only on start, normalizes/commits ingress then runs
   await s.session.stop();
   assert.equal(s.scheduler.pending.size, 0); assert.equal(s.transport.disposed, 1); assert.equal(s.unwatch, 1);
   assert.equal(s.knowledge.closed, 0); assert.equal(s.llmClosed, 0); assert.equal(s.f.repository.getHealth().state, 'ready');
+});
+
+test('session forwards the response logger to its shared online and retain caller', async t => {
+  const rows: Array<[string, string]> = [];
+  const s = await fixture({}, false, undefined, undefined, (stage, output) => { rows.push([stage, output]); });
+  t.after(() => s.session.stop());
+  await s.session.start();
+  await s.transport.event('小忆 hello'); await s.scheduler.tick();
+  assert.deepEqual(rows, [['router', '{"mode":"chat"}'], ['reply', 'hello']]);
+  assert.deepEqual(s.transport.sent, ['hello']);
+  for (let i = 0; i < 8 && !rows.some(([stage]) => stage === 'retain'); i++) await s.scheduler.tick();
+  assert.ok(rows.some(([stage, output]) => stage === 'retain' && output === '[]'));
+  assert.equal(rows.length, s.calls.length, 'one response log per actual completed model call');
 });
 
 test('session forwards optional diagnostics to online failures without changing reply outcome', async () => {
@@ -247,13 +269,16 @@ test('internal scheduler stop cancels coordinator deadline timers but retains un
   const s = await fixture(); let entered = false; let finish!: () => void;
   const held = new Promise<void>(resolve => { finish = resolve; });
   s.knowledge.beforeAdd = async () => { entered = true; await held; };
-  await s.session.start(); await s.transport.event('ordinary retained-only statement'); await s.scheduler.tick();
+  s.enableRetainFacts();
+  await s.session.start(); await s.transport.event('ordinary retained-only statement');
+  for (let i = 0; i < 8 && !entered; i++) await s.scheduler.tick();
   assert.equal(entered, true);
   assert.ok(Object.values(s.f.control.get().intents).some(intent => intent.externalWrite === 'in_flight'));
   s.scheduler.fail = true; await s.scheduler.tick(); await s.session.stop();
   assert.equal(s.session.getStatus().phase, 'stopped'); assert.equal(s.scheduler.pending.size, 0); assert.equal(s.unwatch, 1);
   assert.ok(Object.values(s.f.control.get().intents).every(intent => intent.externalWrite === 'unknown'));
-  assert.deepEqual(s.calls, []); assert.equal(s.transport.sent.length, 0);
+  assert.ok(s.calls.length > 0 && s.calls.every(stage => stage === 'retain'));
+  assert.equal(s.transport.sent.length, 0);
   finish();
   for (let i = 0; i < 400; i++) await Promise.resolve();
   assert.equal(Object.keys(s.f.control.get().activeMemory).length, 0);

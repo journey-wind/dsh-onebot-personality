@@ -18,6 +18,9 @@ export interface VersionInput {
   text: string; provenance: Provenance;
   expectedBankRevision?: number; templateId?: string; coveredRevision?: number;
   eventStart?: number; eventEnd?: number; entities?: string[]; scopeKey?: string; generatedAt?: number;
+  fact?: MemoryVersion['fact']; evidence?: MemoryVersion['evidence']; templateIds?: string[]; lastObservedAt?: number;
+  replaces?: MemoryVersion['replaces'];
+  expectedTarget?: { memoryId: string; version: number };
 }
 export interface VersionPlan { bankKey: string; memoryId: string; version: number; intentId: string; contentHash: string }
 export function memoryIdFor(bankKey: string, kind: MemoryVersion['kind'], logicalKey: string): string {
@@ -186,6 +189,9 @@ export class BankCoordinator {
       }
       const activeKey = draft.activeMemory[input.memoryId];
       const active = activeKey ? draft.memories[activeKey] : undefined;
+      if (input.expectedTarget && draft.activeMemory[input.expectedTarget.memoryId] !== memoryVersionKey(input.expectedTarget.memoryId, input.expectedTarget.version)) {
+        throw new BankError('activation-cas-conflict');
+      }
       if (allVersions.some(memory => memory.botId !== bank.botId || memory.personalityId !== bank.personalityId)) throw new BankError('memory-identity-conflict');
       draft.intents[intentId] = {
         intentId, bankKey: input.bankKey, memoryId: input.memoryId, version, marker: encoded.marker, contentHash: encoded.hash,
@@ -203,6 +209,11 @@ export class BankCoordinator {
         ...(input.coveredRevision === undefined ? {} : { coveredRevision: input.coveredRevision }),
         ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
         ...(input.generatedAt === undefined ? {} : { generatedAt: input.generatedAt }),
+        ...(input.fact === undefined ? {} : { fact: structuredClone(input.fact), updatedAt: this.now() }),
+        ...(input.replaces === undefined ? {} : { replaces: structuredClone(input.replaces) }),
+        ...(input.evidence === undefined ? {} : { evidence: structuredClone(input.evidence) }),
+        ...(input.templateIds === undefined ? {} : { templateIds: [...input.templateIds] }),
+        ...(input.lastObservedAt === undefined ? {} : { lastObservedAt: input.lastObservedAt }),
         ...(input.eventStart === undefined ? {} : { eventStart: input.eventStart }),
         ...(input.eventEnd === undefined ? {} : { eventEnd: input.eventEnd }), entities: input.entities ?? [],
       };
@@ -335,8 +346,10 @@ export class BankCoordinator {
       if (intent.expectedNoActive === undefined) throw new BankError('intent-cas-expectation-missing');
       intent.ownerFence = this.repository.fence;
       const active = pointer ? draft.memories[pointer] : undefined;
+      const replaced = memory.replaces && draft.memories[memoryVersionKey(memory.replaces.memoryId, memory.replaces.version)];
       const mismatch = (intent.expectedBankRevision !== undefined && bank.revision !== intent.expectedBankRevision)
-        || (intent.expectedNoActive === true ? active !== undefined : active?.version !== intent.expectedActiveVersion);
+        || (intent.expectedNoActive === true ? active !== undefined : active?.version !== intent.expectedActiveVersion)
+        || (!!memory.replaces && (!replaced || !replaced.active || replaced.referenceOnly === true));
       if (mismatch) {
         memory.state = 'invalidated'; memory.active = false; delete memory.text;
         intent.state = 'invalidated'; delete intent.text;
@@ -348,7 +361,7 @@ export class BankCoordinator {
       // window where the reader has not persisted its selected dependency versions yet.
       // Yield without holding the barrier or spending failure retries; the saved candidate
       // and settled knowledge write are reused when the reader finishes (or expires).
-      if (active && (memory.kind === 'observation' || memory.kind === 'mental-model')) {
+      if ((active || replaced) && (memory.fact !== undefined || memory.kind === 'observation' || memory.kind === 'mental-model')) {
         const now = this.now();
         if (Object.values(draft.replies).some(reply => reply.bankKey === plan.bankKey
           && ['pending', 'generating', 'prepared', 'sending'].includes(reply.state) && reply.deadlineAt > now)) {
@@ -360,9 +373,11 @@ export class BankCoordinator {
         const previousIntent = draft.intents[active.writeIntentId];
         if (previousIntent?.docIds.length) this.queueMaintenance(draft, 'cleanup', plan.bankKey, previousIntent.intentId, previousIntent.docIds);
       }
+      if (replaced) replaced.referenceOnly = true;
       memory.state = 'active'; memory.active = true; memory.stale = false; memory.freshness = 'fresh';
       intent.state = 'active'; draft.activeMemory[plan.memoryId] = memoryVersionKey(plan.memoryId, plan.version);
       bank.revision = next(bank.revision);
+      if (memory.fact) memory.publicationBankRevision = bank.revision;
       return false;
     });
     if (conflict) throw new BankError('activation-cas-conflict');

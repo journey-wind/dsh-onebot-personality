@@ -18,6 +18,7 @@ import { OwnedSqliteBackend, OwnedStorageError } from '../storage/sqlite.js';
 import { StorageError } from '../storage/repository.js';
 import { reportError } from './error-log.js';
 import type { ErrorReporter } from './error-log.js';
+import { createResponseReporter } from './response-log.js';
 import type { ConfigurationReader, CurrentConfiguration } from './configuration.js';
 import { RuntimeError } from './configuration.js';
 import { RuntimeSession } from './session.js';
@@ -154,6 +155,7 @@ export async function openOwnedRuntime(ctx: Context, readConfiguration: Configur
 
     session = new RuntimeSession(domains.repository, ctx.llm, ctx.knowledge, {
       ...(reporter ? { reportError: reporter } : {}),
+      reportResponse: createResponseReporter(name => ctx.logger(name)),
       readConfiguration: () => {
         const current = pull();
         // Do not construct a C session on storage selected by a superseded A startup.

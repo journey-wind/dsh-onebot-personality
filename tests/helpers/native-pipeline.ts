@@ -70,8 +70,15 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
           assert.equal('tools' in options, false, 'no model tools are exposed');
           assert.ok(['router', 'reply', 'retain'].includes(config.model), 'no recall/reflect or hidden model call');
           calls.push(config.model);
-          const text = config.model === 'router' ? '{"mode":"chat"}'
-            : config.model === 'retain' ? '{"facts":[]}' : literalReply;
+          const messages = options.messages as unknown as { content: { text: string }[] }[];
+          const payload = JSON.parse(messages[0]!.content[0]!.text); const input = payload.task ?? payload;
+          const retainOutput = input.facts ? { indexes: input.facts.map((_: unknown, index: number) => ({ index,
+            eventTime: { expression: '', precision: 'unknown', ambiguous: true }, entities: [], relations: [] })) }
+            : input.sourceKind === 'confirmed-bot-behavior' ? []
+              : [{ summary: '用户向机器人问候', confidence: 'reported', inferred: false, timeliness: 'permanent-effect',
+                support: [{ evidenceId: null, quote: input.evidence?.[0]?.message }], opposition: [] }];
+          const text = config.model === 'router' ? '{"topicText":"greeting","mode":"chat","mergeable":false}'
+            : config.model === 'retain' ? JSON.stringify(retainOutput) : literalReply;
           yield { type: 'text-delta', index: 0, text };
           yield { type: 'block-end', index: 0, block: { type: 'text', text } };
           yield { type: 'finish', reason: { kind: 'stop' } };
@@ -171,8 +178,8 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
     await until(() => {
       checkGateway(); const status = first.session.getStatus();
       return sent.length === 1 && (status.tasks.done ?? 0) >= 2
-        && status.banks.reduce((sum, bank) => sum + bank.activeMemories, 0) >= 2;
-    }, 'confirmed send plus raw and experience retention');
+        && status.banks.reduce((sum, bank) => sum + bank.activeMemories, 0) === 1;
+    }, 'confirmed send plus atomic fact retention and empty reply extraction');
     const status = first.session.getStatus();
     assert.equal(status.rejectedEvents, 0); assert.equal(status.storage.state, 'ready');
     assert.deepEqual(status.errorCodes, []); assert.deepEqual(status.workers.errorCodes, []);
@@ -181,18 +188,19 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
     assert.equal(actions.filter(value => value.action === 'get_group_member_info').length, 0);
     assert.equal(calls.filter(stage => stage === 'router').length, 1);
     assert.equal(calls.filter(stage => stage === 'reply').length, 1);
-    assert.equal(calls.filter(stage => stage === 'retain').length, 2);
+    assert.ok(calls.filter(stage => stage === 'retain').length >= 3);
     assert.ok(calls.every(stage => ['router', 'reply', 'retain'].includes(stage)));
     const documents = knowledge.listBases().flatMap(base => knowledge.listDocuments(base.id))
       .filter(doc => !beforeDocumentIds.has(doc.id));
-    assert.ok(documents.length >= 2, 'real public KnowledgeService contains raw and confirmed-experience documents');
+    assert.equal(documents.length, 1, 'real public KnowledgeService contains only the atomic fact, no raw or reply document');
     const texts = documents.map(doc => {
       const detail = knowledge.getDocument(doc.id, { includeChunks: false });
       assert.equal(typeof detail.rawText, 'string');
       return decodePluginDocument(doc.title, detail.rawText!).text;
     });
-    assert.ok(texts.some(text => text.includes(inboundText)), 'real raw evidence persisted');
-    assert.ok(texts.some(text => text.includes(literalReply)), 'real confirmed experience persisted');
+    assert.ok(texts[0]!.startsWith('用户向机器人问候'), 'atomic proposition is the knowledge body');
+    assert.ok(texts[0]!.includes(inboundText), 'complete original appears only as supporting evidence');
+    assert.equal(texts.some(text => text.includes(literalReply)), false, 'empty reply extraction never persists a standalone reply');
     const firstClosed = deadline(once(socket, 'close'), 'first runtime websocket close');
     await deadline(first.close(), 'first owned runtime close'); owned = undefined;
     await firstClosed;
@@ -205,7 +213,7 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
     await until(() => {
       checkGateway(); const cold = second.session.getStatus();
       return cold.transport.state === 'ready' && (cold.tasks.done ?? 0) >= completedDone
-        && cold.banks.reduce((sum, bank) => sum + bank.activeMemories, 0) >= 2;
+        && cold.banks.reduce((sum, bank) => sum + bank.activeMemories, 0) === 1;
     }, 'cold native runtime recovers committed tasks and memories');
     assert.equal(sockets.length, 2);
     assert.deepEqual(calls, completedCalls, 'cold recovery does not regenerate old model work');

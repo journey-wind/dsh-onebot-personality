@@ -1,5 +1,22 @@
 # 0.1.0 实际验证与分层验收记录
 
+## 原子事实长期记忆改造 / 当前结果
+
+Node 24.22.1、pnpm 11.28.5。`pnpm run check` 已执行：类型检查与构建通过，完整测试 **990项，982通过、2失败、6跳过**，约32.09秒；命令退出1，不宣称全绿。
+
+最终源码再次执行 `pnpm run typecheck`、`pnpm run build` 及本轮定向集合（facts/fact-index/retain/derived/recall/session/knowledge-real）：**145项全部通过**，约9.91秒；本轮涉及文件的 `git diff --check` 退出0（仅LF/CRLF提示）。
+
+本轮覆盖原子数组、情绪 reported+inferred、完整原文null引用、事实ID＋固定版本完整summary引用、同批/跨消息归并、群/私聊ID隔离、时间补全跨日重试、无事实零知识调用、超容量续存、遗忘级联擦除、不重建失效事实、固定模板共享、并发版本pin和批量发布CAS。原生公共knowledge/真实SQLite/loopback＋模拟模型管线已更新为仅事实入库并通过冷恢复；本轮未调用真实QQ、真实模型/embedding/rerank、未安装当前profile、未启动替代Web服务。
+
+用户明确本轮暂不处理的两项失败：
+
+- `topic-index.test`：shared document remains until last reference finishes；夹具提交时报 `reply-merge-reference-invalid`。
+- `vision-online.test`：`{"missing":true}` 图片缺失降级分支，断言实际1/期望0。
+
+未判定以上两项的根因或历史归属，不隐藏失败，不修改对应产品功能。旧数据由用户自行删除，无自动迁移/清库。遗忘后只刷新仍有效独立事实，不重新提取旧消息、不恢复失效合并事实。
+
+工作区已有用户未提交的模型日志/DSH回复改动，保持原样。整树 `git diff --check` 发现既有 `src/llm/dsh-reply.ts:377` 空白问题，不在本轮修改范围内。
+
 ## 环境与范围
 
 2026-11-05 用户确认后，权限快照为 danger-full-access、禁止审批提示。Node实测24.22.1，pnpm11.28.5。所有命令在插件工作区执行；未安装当前profile、未启动替代Web服务，也没有继续ACL修复或绕过脚本策略。2026-11-06目标扩展后，另经授权只读连接SnowLuma核验账号/统计事件；仍未向真实QQ发送消息或调用真实模型。
@@ -10,7 +27,7 @@ pnpm install --ignore-scripts 退出0，真实锁文件与 dist 已生成。依�
 
 `pnpm run check`（typecheck、build、完整测试）最终退出 0：**555 项，549 通过，0 失败，6 项平台/权限跳过**，测试耗时 14.39 秒。新增 18 项回归，包含同 scope 待刷新可读、跨 scope 隔离、刷新失败保留旧摘要、冷库字段补齐且不清硬 stale、近期回复继承待更新依赖、阶段间 freshness 变化及最坏标签长度 token 预留、撤权/遗忘/硬失效仍阻断、事务内发布避让四种在线状态、过期读者不阻塞、无成本 defer/checkpoint/知识写复用及等待期间新事实的 CAS 重算。
 
-首轮聚焦测试 143 项中 5 项新增银行发布测试失败，原因是测试插入 ReplyRecord 使用了 metadata guard；改为正确 content guard 后完整套件通过，未放松生产内容写屏障。末次完整测试还覆盖了 freshness 标签变长的保守预算预留。`git diff --check` 退出 0，仅有现存 LF/CRLF 提示。未调用真实模型、未发送真实 QQ 消息、未手改线上控制库或自动重启宿主；当前运行实例是否已重载此构建尚未验证。[新语义和兼容边界](pipelines.md#摘要新鲜度与安全有效性)。
+首轮聚焦测试 143 项中 5 项新增银行发布测试失败，原因是测试插入 ReplyRecord 使用了 metadata guard；改为正确 content guard 后完整套件通过，未放松生产内容写屏障。末次完整测试还覆盖了 freshness 标签变长的保守预算预留。`git diff --check` 退出 0，仅有现存 LF/CRLF 提示。未调用真实模型、未发送真实 QQ 消息、未手改线上控制库或自动重启宿主；当前运行实例是否已重载此构建尚未验证。[新语义和兼容边界](pipelines.md#固定模板与新鲜度)。
 
 ## 历史完整结果 / goal round 14
 

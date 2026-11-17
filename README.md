@@ -11,14 +11,14 @@
 - 默认关闭的[当前消息识图](docs/current-message-vision.md)：精确 HTTPS 图片域名允许列表、有界下载与真实像素验证、Host 原生图片附件；缺少专用计价时有明确预算估算。独立开启 router 分类后，表情包直接 reply，事实图片描述驱动 recall/reflect 检索整理再 reply；不猜测 SnowLuma 本地缓存路径，不将图片或图片回复经验写入长期记忆。Host 附件和供应商可能保留图片，须另行确认。
 - Native Schemastery配置与secret token；正向OneBot v11 Bearer/身份核验、允许列表、会话串行和字面text发送。
 - 独立SQLite控制库/删除日志、跨进程owner、任务lease/checkpoint/重试；unknown不盲目重发，只有确认成功的普通文本回复分段进入experience；图片回复排除。
-- 原文先存、后台facts提取、实体/时间词法召回、来源闭包与实时成员授权；observation及三个固定mental-model模板的dirty/CAS刷新。
+- [事实专用长期记忆](docs/pipelines.md)：原子事实/情绪提取、完整证据、时效标记与固定系统时间补全；同群ID或私聊ID范围内归并，原始消息和回复仅为证据，无事实零知识写入。实体/时间索引独立提取，四个固定模板共享事实并以dirty/CAS刷新。
 - proactive-off owned knowledge bank、canonical/hash精确对账、版本激活与物理遗忘；独立向量修复追踪真实在途操作。
 - 根级已观察配置策略日志，覆盖启动/停止交接；各SDK/body/commit边界仍同步核验当前配置与完整闭包。
 - 默认 direct 回复不执行工具；可选 dsh-session 回复支持有界多步 Agent，按人格 `allowedTools` 白名单开放工具（默认空），仍受宿主权限/审批限制，不执行 CQ 代码。直接开放宿主知识工具不经过插件来源过滤，详见[DSH 回复后端](docs/dsh-reply.md)。原创 SVG 与中英文显示资源。
 
 ## 已验证与限制
 
-完整回归 **857项：851通过、0失败、6平台/权限跳过**（含当前消息识图、DSH 多步工具回复及持久化、Web 配置草稿、交互与浏览器 factory 测试）。包括真实SQLite双进程/强杀释放、真实Cordis、真实knowledge公共API/冷重开、loopback网关及Native entry生命周期。实际安装检查使用独立临时home/profile，不改当前GUI。
+本轮原子事实改造完整回归 **990项：982通过、2失败、6平台/权限跳过**；类型检查和构建通过。两项失败为临时主题索引合并引用夹具、缺失图片降级断言，用户明确本轮暂不处理，不宣称完整回归全绿。事实提取、归并、模板、固定引用、并发CAS与原生knowledge冷恢复相关测试通过；详见[验证记录](docs/verification.md)。既有验证包含真实SQLite双进程/强杀释放、真实Cordis、真实knowledge公共API/冷重开、loopback网关及Native entry生命周期。实际安装检查使用独立临时home/profile，不改当前GUI；本轮未安装或启用当前profile。
 
 不宣称：全历史穷尽摘要、自然语言必真、供应商远端取消、跨整个进程重启的连续速率预算、未观察离线配置历史可还原、整目录旧备份安全恢复、Windows DACL自动认证、OCR/真实模型或当前 profile 的完整浏览器联调已通过。详见[验证记录](docs/verification.md)与[边界说明](docs/open-issues.md)。
 
@@ -73,6 +73,14 @@ pnpm pack --pack-destination artifacts
 | `owned-runtime-startup-failed` | 运行时启动失败；查看相邻的 bootstrap / session 错误码。 |
 
 插件现有 `getStatus()` 仍返回运行状态及错误码；日志统一交给宿主 logger，不新增插件专用网页日志查看器。
+
+### 模型返回正文日志
+
+router、recall、reflect、retain、reply 五个槽位的完整文本返回均通过现有 `ctx.logger` 以 `info` 级别记录，无新增开关。logger 名称为 `onebot-personality:<槽位>`，唯一参数是模型返回的原始正文，不附加业务字段；JSON 输出不重新格式化，格式修复的每次完整返回分别记录，即使后续 JSON/schema 校验失败也保留该次返回。
+
+仅在完整输出及现有调用后授权检查通过后记录；超时、取消、不完整流不新增半截正文日志，缓存或历史分析复用不重复记录。`dsh-session` 回复后端仅记录通过现有持久化与完整性校验的最终回复，不记录中间工具步骤、reasoning、用户输入、提示词、图片或整个会话事件。日志失败不改变模型调用、预算、格式修复、重试、降级或发送行为，原有错误诊断保持不变。
+
+**模型正文不脱敏、不额外截断，可能复述聊天、记忆或图片描述。启用文件 exporter 后，这些内容会随宿主日志落盘；请限制日志访问并在分享前复查。** 时间、级别、名称和 JSONL 外层结构仍由宿主 logger / exporter 提供，不创建独立正文日志文件。
 
 ### 终端与每日文件输出
 

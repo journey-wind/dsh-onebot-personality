@@ -85,8 +85,24 @@ export const messageSchema = z.object({
 }).strict();
 export type MessageRecord = z.infer<typeof messageSchema>;
 
+export const timelinessSchema = z.enum(['ultra-short-lived', 'short-lived', 'long-lived', 'permanent-effect']);
+export const factCitationSchema = z.object({
+  evidenceId: key.nullable(), quote: z.string().min(1).max(65536),
+}).strict();
+export const evidenceRecordSchema = z.object({
+  evidenceId: key.nullable(), recordId: key.optional(),
+  factRef: dependencySchema.optional(),
+  quote: z.string().min(1).max(65536), author: key,
+  family: z.enum(['world', 'bot-experience']), observedAt: eventTimestamp,
+  timeSource: z.enum(['message', 'system', 'send']), timeZone: key,
+  entityScope: key, qqIds: z.array(id).max(256), provenance: provenanceSchema,
+}).strict();
+export type FactEvidenceRecord = z.infer<typeof evidenceRecordSchema>;
 export const factSchema = z.object({
-  content: z.string().min(1).max(8192), quote: z.string().min(1).max(16384),
+  content: z.string().min(1).max(8192), quote: z.string().min(1).max(65536),
+  timeliness: timelinessSchema.optional(),
+  support: z.array(factCitationSchema).min(1).max(32).optional(),
+  opposition: z.array(factCitationSchema).max(32).optional(),
   confidence: z.enum(['reported', 'corroborated', 'disputed', 'inferred', 'unknown']),
   inferred: z.boolean(),
   eventTime: z.object({
@@ -99,6 +115,18 @@ export const factSchema = z.object({
   relations: z.array(z.object({ from: key, to: key, relation: z.string().max(128), inferred: z.boolean() }).strict()).max(32),
 }).strict();
 export type ExtractedFact = z.infer<typeof factSchema>;
+export const factPublicationSchema = z.object({
+  memoryId: key, operationKey: key, fact: factSchema, evidence: z.array(evidenceRecordSchema).max(64),
+  provenance: provenanceSchema, templateIds: z.array(key).max(4), scopeKey: key,
+  lastObservedAt: eventTimestamp, replaces: dependencySchema.optional(), expectedTarget: dependencySchema.optional(),
+}).strict();
+export const factBatchSchema = z.object({
+  inputBankRevision: count, coveredRevision: count.optional(),
+  entries: z.array(factPublicationSchema).max(32),
+  published: z.array(key).max(32),
+}).strict();
+export type FactPublication = z.infer<typeof factPublicationSchema>;
+export type FactBatch = z.infer<typeof factBatchSchema>;
 
 export const taskSchema = z.object({
   taskId: key, kind: z.enum(['retain', 'experience', 'observation', 'mental-model']),
@@ -113,6 +141,13 @@ export const taskSchema = z.object({
   ownerId: key.optional(), fence: count.optional(), leaseUntil: timestamp.optional(),
   checkpoint: z.object({ facts: z.array(factSchema).max(32).optional(), memoryIds: z.array(key).max(128).optional(),
     dirtyRecorded: z.boolean().optional(),
+    evidence: z.array(evidenceRecordSchema).max(64).optional(),
+    indexed: z.boolean().optional(),
+    factBatch: factBatchSchema.optional(),
+    inputIdentity: hash.optional(),
+    derivedFacts: z.array(factSchema).max(32).optional(),
+    derivedEvidence: z.array(evidenceRecordSchema).max(64).optional(),
+    derivedCoveredRevision: count.optional(),
     derived: z.object({ text: z.string().min(1).max(131072), memoryId: key, operationKey: key,
       inputBankRevision: count, coveredRevision: count }).strict().optional(),
   }).strict(),
@@ -142,6 +177,10 @@ export const memorySchema = z.object({
   createdAt: timestamp, eventStart: eventTimestamp.optional(), eventEnd: eventTimestamp.optional(),
   supersedes: dependencySchema.optional(), templateId: key.optional(), coveredRevision: count.optional(),
   entities: z.array(key).max(128), scopeKey: key.optional(), generatedAt: timestamp.optional(),
+  fact: factSchema.optional(), evidence: z.array(evidenceRecordSchema).max(64).optional(),
+  templateIds: z.array(key).max(4).optional(), lastObservedAt: eventTimestamp.optional(),
+  updatedAt: timestamp.optional(), referenceOnly: z.boolean().optional(), replaces: dependencySchema.optional(),
+  publicationBankRevision: count.optional(),
 }).strict();
 export type MemoryVersion = z.infer<typeof memorySchema>;
 

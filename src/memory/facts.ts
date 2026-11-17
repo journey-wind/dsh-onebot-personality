@@ -6,18 +6,43 @@ import type { ExtractedFact, MessageRecord } from '../storage/model.js';
 /** Exactly one independent message/confirmed segment, not a multi-source corroboration set. */
 export interface FactEvidence {
   readonly text: string;
+  /** Complete original quote when text is a rendered evidence envelope. */
+  readonly quote?: string;
   /** Host-owned message/segment + source-epoch scope; never a bank-wide nickname identity. */
   readonly entityScope: string;
   readonly qqIds: readonly string[];
   readonly timeZone: string;
-  /** Omitted for bot experience: the original user message time is not the send time. */
+  /** Actual source timestamp when available; never the original user time for bot experience. */
   readonly eventTimeMs?: number;
+  /** Host-owned citation identity; null/omitted means the input has no explicit citation ID. */
+  readonly evidenceId?: string | null;
+  /** A fixed fact-version quotation is not an independent original world report. */
+  readonly isFactReference?: boolean;
+  readonly independentWorldReport?: boolean;
+  /** Host identity marker, e.g. qq:200; never a nickname inferred from message text. */
+  readonly author?: string;
+  /** Fixed by the host before dispatch/checkpoint; validation never samples the clock. */
+  readonly observedAt?: number;
+  readonly timeSource?: 'message' | 'system' | 'send';
 }
 export class FactValidationError extends Error {
   override readonly name = 'FactValidationError';
   constructor() { super('invalid-retain-facts'); }
 }
 const extractionSchema = z.object({ facts: z.array(factSchema).max(32) }).strict();
+const citationSchema = z.object({
+  evidenceId: z.string().min(1).max(1024).nullable(), quote: z.string().min(1).max(65536),
+}).strict();
+const atomicFactSchema = z.object({
+  summary: z.string().min(1).max(8192),
+  confidence: z.enum(['reported', 'corroborated', 'disputed', 'inferred', 'unknown']),
+  inferred: z.boolean(),
+  timeliness: z.enum(['ultra-short-lived', 'short-lived', 'long-lived', 'permanent-effect']),
+  support: z.array(citationSchema).min(1).max(32),
+  opposition: z.array(citationSchema).max(32),
+}).strict();
+const atomicFactsSchema = z.array(atomicFactSchema).max(32);
+type AtomicFact = z.infer<typeof atomicFactSchema>;
 const controls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
 function clean(value: string, nonempty = false): void {
   if (controls.test(value) || (nonempty && !value.trim())) throw new FactValidationError();
@@ -108,19 +133,81 @@ function verifiedTime(time: ExtractedFact['eventTime'], evidence: FactEvidence):
   return verified;
 }
 
-/** Pure, bounded schema + evidence validation, also used on durable checkpoint reload. */
-export function validateFacts(input: unknown, evidence: FactEvidence): ExtractedFact[] {
+function validateReferences(fact: AtomicFact, evidence: readonly FactEvidence[]): { support: FactEvidence[]; opposition: FactEvidence[] } {
+  clean(fact.summary, true);
+  const ids = new Set<string>();
+  for (const item of evidence) {
+    if (item.evidenceId === undefined || item.evidenceId === null) continue;
+    clean(item.evidenceId, true);
+    if (ids.has(item.evidenceId)) throw new FactValidationError();
+    ids.add(item.evidenceId);
+  }
+  const resolve = (citation: AtomicFact['support'][number]): FactEvidence[] => {
+    clean(citation.quote, true);
+    if (citation.evidenceId !== null) clean(citation.evidenceId, true);
+    const matching = evidence.filter(item => (item.evidenceId ?? null) === citation.evidenceId
+      && (item.quote ?? item.text) === citation.quote);
+    // Unlabelled raw quotes can legitimately recur in multiple original messages. Keep
+    // their host identities as a set; do not invent a public ID to disambiguate them.
+    if (matching.length === 0 || (citation.evidenceId !== null && matching.length !== 1)) throw new FactValidationError();
+    return matching;
+  };
+  const support = fact.support.flatMap(resolve); const opposition = fact.opposition.flatMap(resolve);
+  if (opposition.some(item => support.includes(item))) throw new FactValidationError();
+  if (fact.confidence === 'disputed' && opposition.length === 0) throw new FactValidationError();
+  if (fact.confidence === 'corroborated') {
+    const reports = support.filter(item => !item.isFactReference && item.independentWorldReport !== false && item.author !== undefined
+      && /^qq:[1-9][0-9]{0,31}$/.test(item.author) && item.timeSource !== 'send')
+      .map(item => ({ author: item.author, original: item.entityScope,
+        quote: (item.quote ?? item.text).normalize('NFKC').replace(/\s+/gu, ' ').trim() }));
+    // A null quote may resolve to multiple authors. Consider every matching identity,
+    // rather than letting whichever duplicate happened to come first determine confidence.
+    const independentPair = reports.some((first, index) => reports.slice(index + 1).some(second =>
+      first.author !== second.author && first.original !== second.original && first.quote !== second.quote));
+    if (!independentPair || opposition.length > 0) throw new FactValidationError();
+  }
+  return { support, opposition };
+}
+
+/** Checks structure/citations, not the truth or semantic atomicity of natural-language propositions. */
+export function validateAtomicFacts(input: unknown, evidence: readonly FactEvidence[]): ExtractedFact[] {
+  const parsed = atomicFactsSchema.safeParse(input);
+  if (!parsed.success) throw new FactValidationError();
+  const facts = parsed.data.map(fact => {
+    validateReferences(fact, evidence);
+    return { content: fact.summary, quote: fact.support[0]!.quote, confidence: fact.confidence,
+      inferred: fact.inferred, timeliness: fact.timeliness, support: fact.support, opposition: fact.opposition,
+      eventTime: { expression: '', precision: 'unknown' as const, ambiguous: true }, entities: [], relations: [],
+    };
+  });
+  return [...new Map(facts.map(fact => [fingerprint(fact), fact])).values()];
+}
+
+/** Pure, bounded internal schema + evidence validation, also used on durable checkpoint reload. */
+export function validateFacts(input: unknown, context: FactEvidence | readonly FactEvidence[]): ExtractedFact[] {
   const parsed = extractionSchema.safeParse(input);
   if (!parsed.success) throw new FactValidationError();
-  const allowedQQ = new Set(evidence.qqIds);
+  const evidenceItems = Array.isArray(context) ? context as readonly FactEvidence[] : [context as FactEvidence];
   const result: ExtractedFact[] = [];
   const seen = new Set<string>();
   for (const fact of parsed.data.facts) {
     clean(fact.content, true); clean(fact.quote, true);
-    // One message/confirmed segment is one independent evidence item, however many quotes
-    // or retries it supplies. Multi-evidence corroboration requires host-counted observations.
-    if (fact.confidence === 'corroborated' || !evidence.text.includes(fact.quote)
-      || fact.inferred !== (fact.confidence === 'inferred')) throw new FactValidationError();
+    let evidence: FactEvidence | undefined;
+    const hasAtomicMetadata = fact.timeliness !== undefined || fact.support !== undefined || fact.opposition !== undefined;
+    if (hasAtomicMetadata) {
+      const metadata = atomicFactSchema.safeParse({ summary: fact.content, confidence: fact.confidence,
+        inferred: fact.inferred, timeliness: fact.timeliness, support: fact.support, opposition: fact.opposition });
+      if (!metadata.success) throw new FactValidationError();
+      const references = validateReferences(metadata.data, evidenceItems);
+      if (fact.quote !== metadata.data.support[0]!.quote) throw new FactValidationError();
+      evidence = references.support[0];
+    } else {
+      // Legacy internal checkpoints have substring quotes, but never gain corroboration by repetition.
+      if (fact.confidence === 'corroborated') throw new FactValidationError();
+      evidence = evidenceItems.find(item => item.text.includes(fact.quote));
+    }
+    if (!evidence) throw new FactValidationError();
+    const allowedQQ = new Set(evidence.qqIds);
     clean(fact.eventTime.expression);
     if (fact.eventTime.expression && !fact.quote.includes(fact.eventTime.expression)) throw new FactValidationError();
     const eventTime = verifiedTime(fact.eventTime, evidence);
@@ -164,7 +251,14 @@ export function validateFacts(input: unknown, evidence: FactEvidence): Extracted
 
 /** Readable lexical evidence, not a JSON envelope. Source ACL/provenance stays host-owned. */
 export function renderFact(fact: ExtractedFact): string {
-  return [fact.content, `原文引文：${fact.quote}`, `可信度：${fact.confidence}；推断：${fact.inferred ? '是' : '否'}`,
+  const renderCitations = (kind: string, citations: NonNullable<ExtractedFact['support']>): string[] =>
+    [...new Map(citations.map(item => [fingerprint(item), item])).values()]
+      .map(item => `${kind}${item.evidenceId === null ? '' : ` [${item.evidenceId}]`}：${item.quote}`);
+  return [fact.content,
+    ...(fact.support === undefined ? [`原文引文：${fact.quote}`] : renderCitations('支持', fact.support)),
+    ...renderCitations('反证', fact.opposition ?? []),
+    `可信度：${fact.confidence}；推断：${fact.inferred ? '是' : '否'}`,
+    ...(fact.timeliness === undefined ? [] : [`时效：${fact.timeliness}`]),
     `事件时间表达：${fact.eventTime.expression || '未提供'}；${fact.eventTime.start === undefined
       ? '时间未知/有歧义（未断言时间戳）' : `宿主核验区间：${fact.eventTime.start} 至 ${fact.eventTime.end}（${fact.eventTime.precision}）`}`,
     ...fact.entities.map(entity => `实体：${entity.key} ${entity.label}`),

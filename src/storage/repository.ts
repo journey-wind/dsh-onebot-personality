@@ -113,6 +113,7 @@ export function projectLedgerEntry(state: ControlState, entry: LedgerEntry): voi
     if (state.activeMemory[memory.memoryId] === memoryVersionKey(memory.memoryId, memory.version)) delete state.activeMemory[memory.memoryId];
     if (forget) {
       delete memory.text;
+      delete memory.fact; delete memory.evidence;
       memory.entities = [];
       delete memory.eventStart;
       delete memory.eventEnd;
@@ -283,7 +284,9 @@ function assertGuardedChanges(before: ControlState, draft: ControlState, guard: 
     if (!old || (memory.text !== undefined && memory.text !== old.text) || (!old.active && memory.active)
       || memory.entities.some(entity => !old.entities.includes(entity))
       || (memory.eventStart !== undefined && memory.eventStart !== old.eventStart)
-      || (memory.eventEnd !== undefined && memory.eventEnd !== old.eventEnd)) check(memory.provenance);
+      || (memory.eventEnd !== undefined && memory.eventEnd !== old.eventEnd)
+      || (memory.fact !== undefined && fingerprint(memory.fact) !== fingerprint(old.fact))
+      || (memory.evidence !== undefined && fingerprint(memory.evidence) !== fingerprint(old.evidence))) check(memory.provenance);
   }
   for (const [intentId, intent] of Object.entries(draft.intents)) {
     const old = before.intents[intentId];
@@ -409,10 +412,12 @@ export function validateControlInvariants(state: ControlState): void {
     if (Object.values(state.messages).some(message => messageAffected(message.sourceRef.sourceId, message.sourceRef.sourceEpoch, message.key, task.target)
       && (message.text !== undefined || message.sanitizedEventJson !== undefined))
       || Object.values(state.memories).some(memory => affected(memory.provenance, task.target)
-        && (memory.text !== undefined || memory.active || memory.entities.length > 0 || memory.eventStart !== undefined || memory.eventEnd !== undefined))
+        && (memory.text !== undefined || memory.fact !== undefined || memory.evidence !== undefined || memory.active || memory.entities.length > 0 || memory.eventStart !== undefined || memory.eventEnd !== undefined))
       || Object.values(state.segments).some(segment => affected(segment.provenance, task.target) && segment.text !== undefined)
       || Object.values(state.tasks).some(work => affected(work.provenance, task.target)
-        && ((work.checkpoint.facts?.length ?? 0) > 0 || work.checkpoint.derived !== undefined))) {
+        && ((work.checkpoint.facts?.length ?? 0) > 0 || work.checkpoint.derived !== undefined
+          || work.checkpoint.evidence !== undefined || work.checkpoint.factBatch !== undefined
+          || work.checkpoint.derivedFacts !== undefined || work.checkpoint.derivedEvidence !== undefined))) {
       throw new StorageError('local-forgotten-body-remains');
     }
   }
@@ -427,6 +432,11 @@ function checkedControl(input: unknown): ControlState {
     const dirty = new Map(Object.values(state.refresh).filter(row => row.scopeKey !== undefined)
       .map(row => [JSON.stringify([row.bankKey, row.scopeKey, row.templateId]), row.dirtyRevision]));
     for (const memory of Object.values(state.memories)) {
+      if (memory.fact && memory.scopeKey && memory.templateIds?.length) {
+        memory.freshness = Object.values(state.refresh).some(row => row.bankKey === memory.bankKey && row.scopeKey === memory.scopeKey
+          && memory.templateIds!.includes(row.templateId) && row.dirtyRevision > row.coveredRevision) ? 'pending_refresh' : 'fresh';
+        continue;
+      }
       if ((memory.kind !== 'observation' && memory.kind !== 'mental-model') || memory.coveredRevision === undefined
         || memory.scopeKey === undefined || memory.templateId === undefined) continue;
       const revision = dirty.get(JSON.stringify([memory.bankKey, memory.scopeKey, memory.templateId]));
