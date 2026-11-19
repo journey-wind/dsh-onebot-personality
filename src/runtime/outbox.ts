@@ -139,7 +139,7 @@ export class Outbox {
   }
 
   /** At most one send walk per reply. Terminal/unknown replies can NEVER resume. */
-  async send(replyId: string): Promise<ReplyRecord> {
+  async send(replyId: string, deadlineAt?: number): Promise<ReplyRecord> {
     if (this.active.has(replyId)) throw new RuntimeError('reply-send-in-progress');
     const initial = this.reply(replyId);
     if (initial.state !== 'prepared') return initial;
@@ -152,7 +152,9 @@ export class Outbox {
         let guard: ContentGuard;
         let prepared: ReturnType<OneBotClient['prepareTextSend']>;
         try {
-          guard = await this.authorize(reply, true, true);
+          const authorized = await this.authorize(reply, true, true);
+          guard = deadlineAt === undefined ? authorized : { ...authorized,
+            validateLive: () => this.now() < deadlineAt && authorized.validateLive?.() === true };
           this.repository.assertContentAllowed(guard);
           if (current.text === undefined || textHash(current.text) !== current.bodyHash) throw new RuntimeError('outbox-body-invalid');
           const message = this.repository.read().messages[reply.messageKey]!;
@@ -235,6 +237,7 @@ export class Outbox {
     const candidate = matches[0]!;
     if (!['sending', 'unknown', 'succeeded', 'failed'].includes(candidate.state)) return;
     const outcome = this.normalizedOutcome(metadata.outcome);
+    const observedAt = this.now();
     const reply = this.reply(candidate.replyId);
     const apply = (draft: ControlState, allowExperience: boolean): void => {
       const segment = draft.segments[candidate.segmentId]!;
@@ -267,8 +270,13 @@ export class Outbox {
         }
       } else {
         segment.state = outcome.state;
-        if (outcome.state === 'succeeded') { segment.qqMessageId = outcome.messageId; delete segment.errorCode; }
-        else segment.errorCode = outcome.state === 'failed' ? 'send-rejected' : 'send-outcome-unknown';
+        if (outcome.state === 'succeeded') {
+          segment.qqMessageId = outcome.messageId; segment.confirmedAt = observedAt; delete segment.errorCode;
+        } else segment.errorCode = outcome.state === 'failed' ? 'send-rejected' : 'send-outcome-unknown';
+        if (outcome.state === 'unknown' && contentAuthorized) {
+          // Match OneBotClient's live late-receipt horizon; never extend on a duplicate unknown.
+          segment.awaitingConfirmationUntil ??= observedAt + 120_000;
+        } else delete segment.awaitingConfirmationUntil;
       }
       if (!contentAuthorized) {
         if (!preserveConfirmedBody) delete segment.text;

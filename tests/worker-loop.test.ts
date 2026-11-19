@@ -42,7 +42,9 @@ class ManualScheduler {
   }
 }
 async function fixture(input: Record<string, unknown> = {}) {
-  const f = await runtimeFixture({ allow: { groupIds: ['300', '301'], privateUserIds: ['200'] }, ...input });
+  // Existing scheduling tests opt out of debounce; quiet-period tests opt back in explicitly.
+  const f = await runtimeFixture({ allow: { groupIds: ['300', '301'], privateUserIds: ['200'] }, ...input,
+    budgets: { newMessageWaitMs: 0, ...(input.budgets as Record<string, unknown> | undefined) } });
   const queue = new RetainTaskQueue(f.repository, { now: () => f.now, random: () => 0.5 });
   const scheduler = new ManualScheduler(f);
   let stopped = 0;
@@ -63,6 +65,12 @@ async function reply(f: Fixture, messageId: string, groupId = '300') {
 async function replyState(f: Fixture, replyId: string, state: ReplyRecord['state']): Promise<ReplyRecord> {
   await f.repository.transact({ kind: 'metadata', fence: f.repository.fence }, draft => { draft.replies[replyId]!.state = state; });
   return f.repository.read().replies[replyId]!;
+}
+// Background-only setups model an already completed online reply, leaving retain queued.
+async function retained(f: Fixture, overrides: Record<string, unknown> = {}): Promise<void> {
+  const admitted = await f.admit(overrides);
+  assert.ok(admitted.status === 'accepted');
+  await replyState(f, admitted.replyId, 'completed');
 }
 async function finish(queue: RetainTaskQueue, lease: TaskLease): Promise<void> {
   await queue.checkpoint(lease, 'derived_jobs_enqueued', {}); await queue.finish(lease);
@@ -85,6 +93,71 @@ test('constructor/requestTick are inert until explicit start; requests coalesce 
   assert.throws(() => loop.start(), /worker-loop-stopped/);
   // The repository/owner/Host handles are NOT the loop's resources to close.
   assert.ok(f.repository.read().ownerActive);
+});
+
+test('quiet period resets on new group messages, isolates chats and does not occupy online slots', async t => {
+  const { f, queue, scheduler, options, derived, retain } = await fixture({ budgets: { newMessageWaitMs: 5000, onlineConcurrency: 1 } });
+  const a = await reply(f, '1');
+  const b = await reply(f, '2', '301');
+  const started: string[] = [];
+  const online = { run: async (id: string) => { started.push(id); return replyState(f, id, 'completed'); } };
+  const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
+  t.after(() => loop.stop()); loop.start();
+  await scheduler.tick(4000);
+  assert.deepEqual(started, []); assert.equal(loop.getStatus().onlineActive, 0);
+  const ordinary = await f.admit({ message_id: '3' });
+  assert.ok(ordinary.status === 'accepted' && ordinary.replyId, 'ordinary group input creates a reply and resets the wait');
+  await scheduler.tick(1000);
+  assert.deepEqual(started, [b], 'busy group must not hold up a quiet group');
+  await scheduler.tick(3750); assert.deepEqual(started, [b]);
+  assert.equal((await f.admit({ message_id: '3' })).status, 'duplicate');
+  await scheduler.tick(250); assert.deepEqual(started, [b, a], 'duplicate does not reset receipt time');
+});
+
+test('private messages restart the configurable quiet period without interrupting active work', async t => {
+  const { f, queue, scheduler, options, derived, retain } = await fixture({ budgets: { newMessageWaitMs: 1000 } });
+  const first = await f.admit({ message_type: 'private', message_id: '1' });
+  assert.ok(first.status === 'accepted' && first.replyId);
+  const started: string[] = []; const hold = gate();
+  const online = { run: async (id: string) => {
+    started.push(id); await replyState(f, id, 'generating'); await hold.promise; return replyState(f, id, 'completed');
+  } };
+  const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
+  t.after(() => loop.stop()); loop.start();
+  await scheduler.tick(750); assert.deepEqual(started, []);
+  const second = await f.admit({ message_type: 'private', message_id: '2' });
+  assert.ok(second.status === 'accepted' && second.replyId);
+  await scheduler.tick(750); assert.deepEqual(started, []);
+  await scheduler.tick(250); assert.deepEqual(started, [first.replyId]);
+  await f.admit({ message_type: 'private', message_id: '3' });
+  await scheduler.tick(1000);
+  assert.deepEqual(started, [first.replyId]);
+  assert.equal(f.repository.read().replies[first.replyId]!.state, 'generating');
+  hold.resolve(); await settle(); await scheduler.tick();
+  assert.deepEqual(started, [first.replyId, second.replyId]);
+});
+
+test('expired pending reply is cancelled even when fresh messages keep the conversation busy', async t => {
+  const { f, queue, scheduler, options, derived, retain } = await fixture({ budgets: { newMessageWaitMs: 5000, onlineDeadlineMs: 5000 } });
+  const id = await reply(f, '1');
+  f.advance(4750); await f.admit({ message_id: '2' });
+  const seen: string[] = [];
+  const online = { run: async (value: string) => {
+    seen.push(value); assert.ok(f.now >= f.repository.read().replies[value]!.deadlineAt);
+    return replyState(f, value, 'cancelled');
+  } };
+  const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
+  t.after(() => loop.stop()); loop.start(); await scheduler.tick();
+  assert.deepEqual(seen, [id]); assert.equal(f.repository.read().replies[id]!.state, 'cancelled');
+});
+
+test('stop during the quiet period prevents later online dispatch', async () => {
+  const { f, queue, scheduler, options, derived, retain } = await fixture({ budgets: { newMessageWaitMs: 5000 } });
+  await reply(f, '1'); let calls = 0;
+  const online = { run: async (id: string) => { calls++; return replyState(f, id, 'completed'); } };
+  const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
+  loop.start(); await scheduler.tick(1000); await loop.stop(); await scheduler.tick(5000);
+  assert.equal(calls, 0); assert.equal(scheduler.timers.size, 0);
 });
 
 test('FIFO receivedAt/sequence per conversation includes outbox completion; other conversations make progress', async () => {
@@ -145,7 +218,7 @@ test('expired pending jobs reach Online.run for cancellation; generating jobs ar
 
 test('online pressure pauses NEW background claims but active background work does not occupy online slots', async () => {
   const { f, queue, scheduler, options, derived } = await fixture();
-  await f.admit({ message_id: '1' }); const backgroundHold = gate(); const onlineHold = gate();
+  await retained(f, { message_id: '1' }); const backgroundHold = gate(); const onlineHold = gate();
   const leases: TaskLease[] = [];
   const retain = { run: async (lease: TaskLease) => { leases.push(lease); await backgroundHold.promise; await finish(queue, lease); } };
   const online = { run: async (id: string) => {
@@ -163,7 +236,7 @@ test('online pressure pauses NEW background claims but active background work do
 
 test('claimNext enforces ORIGINAL snapshot retainConcurrency rather than current settings', async () => {
   const { f, queue, scheduler, options, derived, online } = await fixture({ budgets: { retainConcurrency: 1 } });
-  await f.admit({ message_id: '1' }); await f.admit({ message_id: '2' });
+  await retained(f, { message_id: '1' }); await retained(f, { message_id: '2' });
   const hold = gate(); const leases: TaskLease[] = [];
   const retain = { run: async (lease: TaskLease) => { leases.push(lease); await hold.promise; await finish(queue, lease); } };
   const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, { ...options,
@@ -176,7 +249,7 @@ test('claimNext enforces ORIGINAL snapshot retainConcurrency rather than current
 });
 
 test('derived work routes to derived.run and same-bank activation serializes while raw work runs beside it', async () => {
-  const { f, queue, scheduler, options, online } = await fixture(); await f.admit();
+  const { f, queue, scheduler, options, online } = await fixture(); await retained(f);
   const raw = Object.values(f.repository.read().tasks)[0]!; const bank = f.repository.read().banks[raw.bankKey]!;
   await f.repository.transact({ kind: 'content', fence: f.repository.fence, botId: bank.botId,
     personalityId: bank.personalityId, provenance: raw.provenance }, draft => {
@@ -194,7 +267,7 @@ test('derived work routes to derived.run and same-bank activation serializes whi
 });
 
 test('120-second leases renew at the default 30-second heartbeat while model work remains unsettled', async () => {
-  const { f, queue, scheduler, options, derived, online } = await fixture(); await f.admit();
+  const { f, queue, scheduler, options, derived, online } = await fixture(); await retained(f);
   const hold = gate(); let lease: TaskLease | undefined;
   const retain = { run: async (value: TaskLease) => { lease = value; await hold.promise; await finish(queue, value); } };
   const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
@@ -207,7 +280,7 @@ test('120-second leases renew at the default 30-second heartbeat while model wor
 });
 
 test('lost lease denies old body callbacks and old failures cannot mutate a newly claimed lease', async () => {
-  const { f, queue, scheduler, options, derived, online } = await fixture(); await f.admit();
+  const { f, queue, scheduler, options, derived, online } = await fixture(); await retained(f);
   const hold = gate(); let old: TaskLease | undefined;
   const retain = { run: async (lease: TaskLease) => { old = lease; await hold.promise; } };
   const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
@@ -222,7 +295,7 @@ test('lost lease denies old body callbacks and old failures cannot mutate a newl
 });
 
 test('an unresolved expired operation is not dispatched twice; replacement lease is deferred without retry cost', async () => {
-  const { f, queue, scheduler, options, derived, online } = await fixture(); await f.admit();
+  const { f, queue, scheduler, options, derived, online } = await fixture(); await retained(f);
   const hold = gate(); let runs = 0;
   const retain = { run: async (_lease: TaskLease) => { runs++; await hold.promise; } };
   const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
@@ -235,7 +308,7 @@ test('an unresolved expired operation is not dispatched twice; replacement lease
 
 test('unsettled expired operations still occupy original-snapshot slots instead of flooding distinct tasks', async () => {
   const { f, queue, scheduler, options, derived, online } = await fixture({ budgets: { retainConcurrency: 1 } });
-  await f.admit({ message_id: '1' }); await f.admit({ message_id: '2' }); const hold = gate(); let runs = 0;
+  await retained(f, { message_id: '1' }); await retained(f, { message_id: '2' }); const hold = gate(); let runs = 0;
   const retain = { run: async (_lease: TaskLease) => { runs++; await hold.promise; } };
   const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
   loop.start(); await scheduler.tick(); assert.equal(runs, 1);
@@ -246,7 +319,7 @@ test('unsettled expired operations still occupy original-snapshot slots instead 
 });
 
 test('source invalidation immediately fences late checkpoints; submitted work is not falsely marked remotely cancelled', async () => {
-  const { f, queue, scheduler, options, derived, online } = await fixture(); await f.admit();
+  const { f, queue, scheduler, options, derived, online } = await fixture(); await retained(f);
   const hold = gate(); let lease: TaskLease | undefined; let externalSettled = false;
   const retain = { run: async (value: TaskLease) => {
     lease = value; await hold.promise; externalSettled = true; await queue.checkpoint(value, 'raw_active', { memoryIds: ['late'] });
@@ -264,17 +337,17 @@ test('source invalidation immediately fences late checkpoints; submitted work is
 
 test('DispatchDeferred happens BEFORE durable task cost, preserving budget/history and using retryAt without busy looping', async () => {
   const { f, queue, scheduler, options, derived, online } = await fixture({ budgets: {
-    onlineRequestsPerMinute: 2, retainRequestsPerMinute: 1, onlineTokensPerMinute: 1000, retainTokensPerMinute: 500,
-  } }); await f.admit();
+    onlineRequestsPerMinute: 2, retainRequestsPerMinute: 1,
+  } }); await retained(f);
   const quota = new ProviderQuota({ readLimits: () => f.current.config.budgets, now: () => f.now });
-  const retryAt = f.now + 60_000; quota.reserve('retain', 'mock', 100, 'retain', f.abort.signal);
+  const retryAt = f.now + 60_000; quota.reserve('retain', 'mock', 'retain', f.abort.signal);
   const reports: [string, string][] = [];
   options.reportError = (component, code) => { reports.push([component, code]); };
   let charged = 0;
   const retain = { run: async (lease: TaskLease) => {
     await queue.checkpoint(lease, 'raw_active', { memoryIds: ['existing-raw'] });
-    quota.reserve('retain', 'mock', 100, 'retain', f.abort.signal); // RetainWorker.admitCall ordering contract.
-    await queue.reserveCall(lease, 100); charged++; await finish(queue, lease);
+    quota.reserve('retain', 'mock', 'retain', f.abort.signal); // RetainWorker.admitCall ordering contract.
+    await queue.reserveCall(lease); charged++; await finish(queue, lease);
   } };
   const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
   loop.start(); await scheduler.tick();
@@ -289,11 +362,11 @@ test('DispatchDeferred happens BEFORE durable task cost, preserving budget/histo
   await scheduler.tick(retryAt - f.now);
   task = Object.values(f.repository.read().tasks)[0]!;
   assert.equal(task.state, 'done'); assert.equal(task.retryCount, 0); assert.equal(task.calls, 1);
-  assert.equal(task.reservedTokens, 100); assert.equal(charged, 1); assert.equal(task.attemptCount, 2); await loop.stop();
+  assert.equal(task.reservedTokens, 0); assert.equal(charged, 1); assert.equal(task.attemptCount, 2); await loop.stop();
 });
 
 test('fixed task failures use queue.fail and sanitize unknown exceptions without leaking bodies', async () => {
-  const { f, queue, scheduler, options, derived, online } = await fixture(); await f.admit({ message_id: '1' }); await f.admit({ message_id: '2' });
+  const { f, queue, scheduler, options, derived, online } = await fixture(); await retained(f, { message_id: '1' }); await retained(f, { message_id: '2' });
   const reports: [string, string][] = [];
   options.reportError = (component, code) => { reports.push([component, code]); throw new Error('broken diagnostic sink'); };
   let runs = 0;
@@ -325,7 +398,7 @@ test('bounded enqueue/maintenance lanes are single-flight and retry independentl
 });
 
 test('stop during a task aborts the shared root and fences late writes without waiting for unabortable work', async () => {
-  const { f, queue, scheduler, options, derived, online, stopCount } = await fixture(); await f.admit();
+  const { f, queue, scheduler, options, derived, online, stopCount } = await fixture(); await retained(f);
   const hold = gate(); let lease: TaskLease | undefined;
   const retain = { run: async (value: TaskLease) => { lease = value; await hold.promise; await queue.checkpoint(value, 'raw_active', { memoryIds: ['late-body'] }); } };
   const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
@@ -339,7 +412,7 @@ test('stop during a task aborts the shared root and fences late writes without w
 });
 
 test('stop while claim is awaiting storage prevents late claim completion from launching work or rescheduling', async () => {
-  const { f, queue, scheduler, options, derived, online } = await fixture(); await f.admit();
+  const { f, queue, scheduler, options, derived, online } = await fixture(); await retained(f);
   const hold = gate(); const original = queue.claimNext.bind(queue); let claimed: TaskLease | undefined; let runs = 0;
   queue.claimNext = async duration => { claimed = await original(duration); await hold.promise; return claimed; };
   const retain = { run: async (_lease: TaskLease) => { runs++; } };

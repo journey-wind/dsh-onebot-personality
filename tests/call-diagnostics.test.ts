@@ -163,21 +163,15 @@ test('internal deadline abort records deadline rather than user cancellation', a
   assert.equal(details.deadlineExceeded, true);
 });
 
-test('image pricing captures the adapter error before its fixed wrapper', async () => {
+test('invalid native input reports a fixed capacity-validation error without dispatch', async () => {
   const image: ImageBlock = { type: 'image', attachment: {
-    attachmentId: 'a'.repeat(64) as ImageBlock['attachment']['attachmentId'], mediaType: 'image/png', width: 16, height: 16, bytes: 100,
+    attachmentId: 'a'.repeat(64) as ImageBlock['attachment']['attachmentId'], mediaType: 'image/png', width: 0, height: 16, bytes: 100,
   } };
-  const f = fixture();
-  const caller = new StageCaller({ ...f.llm, imageRequestPricing: () => {
-    throw Object.assign(new TypeError('PRIVATE_PRICING'), { code: 'EPIPE' });
-  } }, 131_072, () => epoch);
-  const epoch = {};
-  const { ctx, records } = context({ images: [image], imageTokenReserve: 10_000,
-    diagnosticOptions: { knownSecrets: ['PRIVATE_PRICING'] } });
-  await assert.rejects(caller.text('reply', 'system', {}, ctx), fixed('image-pricing-invalid'));
-  const details = diagnostic(records, 'image-pricing', 'image-pricing-invalid');
-  assert.equal(details.errorType, 'TypeError');
-  assert.equal(details.networkCode, 'EPIPE');
+  const f = fixture(); const epoch = {};
+  const caller = new StageCaller(f.llm, 131_072, () => epoch);
+  const { ctx, records } = context({ images: [image] });
+  await assert.rejects(caller.text('reply', 'system', {}, ctx), fixed('image-input-invalid'));
+  const details = diagnostic(records, 'validate', 'image-input-invalid');
   assert.equal(details.internalType, 'StageError');
   assert.equal(f.calls(), 0);
 });

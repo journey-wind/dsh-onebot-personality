@@ -36,13 +36,14 @@ test('invalid durable snapshot errors expose no raw fields, credentials or schem
   });
 });
 
-test('nonreply token reservation preserves capacity for reply without resetting accumulated costs', () => {
-  const budget = new CallBudget(Date.now() + 10_000, 3, 1000, true, 700);
-  budget.claim('router', 100, 100);
-  assert.throws(() => budget.claim('recall', 100, 100), /token-budget/);
-  assert.equal(budget.calls, 1); assert.equal(budget.reservedTokens, 200);
-  budget.claim('reply', 400, 200);
-  assert.equal(budget.calls, 2); assert.equal(budget.reservedTokens, 800);
+test('nonreply calls preserve the last slot for reply', () => {
+  const budget = new CallBudget(Date.now() + 10_000, 3);
+  budget.claim('router');
+  budget.claim('recall');
+  assert.throws(() => budget.claim('reflect'), /call-budget/);
+  budget.claim('reply');
+  assert.equal(budget.calls, 3);
+  assert.throws(() => budget.claim('reply'), /call-budget/);
 });
 
 test('tighter nonreply deadline prevents dispatch while sharing the original cumulative budget', async () => {

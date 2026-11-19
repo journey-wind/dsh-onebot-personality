@@ -74,6 +74,8 @@ export const PlainConfig = S.object({
       .description('独立私有状态目录的绝对路径；真正启用时必填，不使用会话工作目录或共享宿主数据库。'),
     privateDirectoryReady: S.boolean().default(false)
       .description('已在外部验证本地盘、可信父目录和私有权限（Windows owner-only DACL）。此确认不代替构建/故障验收，不支持整体旧备份安全开放恢复。'),
+    chatMessagesPerSource: natural(50, 1, 10_000)
+      .description('同一机器人、人格和会话合计保留的入站及已确认出站聊天记录数，不含待办暂存。'),
   }),
   allow: S.object({
     groupIds: S.array(id()).max(1000).default([]),
@@ -112,6 +114,8 @@ export const PlainConfig = S.object({
   }),
   budgets: S.object({
     onlineConcurrency: natural(4, 1, 64), retainConcurrency: natural(2, 1, 32),
+    newMessageWaitMs: natural(5000, 0, 600_000)
+      .description('开始 router 前等待同一群聊或私聊没有新消息的时长（毫秒），默认 5 秒；收到新消息重新计时，0 表示不等待。等待计入在线总截止时间。'),
     retainMaxRetries: natural(5, 0, 20),
     reflectMaxRecallRounds: natural(3, 1, 3), onlineMaxLlmCalls: natural(12, 2, 64),
     retainMaxLlmCalls: natural(8, 1, 32), onlineDeadlineMs: natural(120_000, 5000, 600_000),
@@ -126,9 +130,6 @@ export const PlainConfig = S.object({
     sendSegmentBytes: natural(16_384, 128, 65_536),
     membershipMaxQueries: natural(32, 0, 1000),
     onlineRequestsPerMinute: natural(60, 1, 10000), retainRequestsPerMinute: natural(30, 1, 10000),
-    onlineTokensPerMinute: natural(120_000, 256, 10_000_000),
-    retainTokensPerMinute: natural(60_000, 256, 10_000_000),
-    maxRetainTaskTokens: natural(100_000, 2048, 1_000_000),
   }),
   memory: S.object({
     refreshFactThreshold: natural(10, 1, 1000), refreshDebounceMs: natural(60_000, 1000, 3_600_000),
@@ -288,11 +289,29 @@ function assertConfigShape(value: unknown, schema: S, ancestors = new Set<object
   } finally { ancestors.delete(value); }
 }
 
+export const RETIRED_TOKEN_BUDGET_FIELDS = ['onlineTokensPerMinute', 'retainTokensPerMinute', 'maxRetainTaskTokens'] as const;
+
+/** Drop only the retired own budget fields, before evaluating or cloning their values. */
+export function withoutRetiredTokenBudgets(input: unknown): unknown {
+  const isPlain = (value: unknown): value is Record<string, unknown> => {
+    if (value === null || typeof value !== 'object') return false;
+    const prototype: unknown = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  };
+  if (!isPlain(input) || !Object.hasOwn(input, 'budgets')) return input;
+  const budget = input.budgets;
+  if (!isPlain(budget) || !RETIRED_TOKEN_BUDGET_FIELDS.some(key => Object.hasOwn(budget, key))) return input;
+  const kept = Object.fromEntries(Object.keys(budget)
+    .filter(key => !RETIRED_TOKEN_BUDGET_FIELDS.some(retired => retired === key)).map(key => [key, budget[key]]));
+  return Object.fromEntries(Object.keys(input).map(key => [key, key === 'budgets' ? kept : input[key]]));
+}
+
 /** Detach immutable host references before schema adaptation; errors never echo input values. */
 export function parseConfig(input: unknown = {}): PluginConfig {
   try {
-    assertConfigShape(input, PlainConfig);
-    return validateConfig(PlainConfig(structuredClone(input) as Parameters<typeof PlainConfig>[0]));
+    const normalized = withoutRetiredTokenBudgets(input);
+    assertConfigShape(normalized, PlainConfig);
+    return validateConfig(PlainConfig(structuredClone(normalized) as Parameters<typeof PlainConfig>[0]));
   } catch (error) {
     if (error instanceof ConfigurationError) throw error;
     throw new ConfigurationError('invalid-config-shape');

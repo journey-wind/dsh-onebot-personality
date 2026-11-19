@@ -10,6 +10,7 @@
     "workspaceRoot": "D:/dsh-workspaces/qq-replies",
     "maxInputTokens": 24576
   },
+  "budgets": { "newMessageWaitMs": 5000 },
   "persistence": { "directory": "", "privateDirectoryReady": false },
   "allow": { "groupIds": [], "privateUserIds": [] }
 }

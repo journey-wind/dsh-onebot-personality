@@ -52,8 +52,8 @@ const uniqueCitations = (items: readonly Citation[]): Citation[] => [...new Map(
 const matches = (citation: Citation, evidence: FactEvidenceRecord) => citation.evidenceId === evidence.evidenceId && citation.quote === evidence.quote;
 export interface FactStoreOptions {
   now: () => number; signal: AbortSignal; guard: () => ContentGuard;
-  admitCall?: (lease: TaskLease, tokens: number) => Promise<void>;
-  beforeCall?: (lease: TaskLease, tokens: number) => Promise<void>;
+  admitCall?: (lease: TaskLease) => Promise<void>;
+  beforeCall?: (lease: TaskLease) => Promise<void>;
 }
 const mergeSchema = z.array(z.object({
   incoming: z.array(z.number().int().nonnegative().max(31)).min(1).max(32),
@@ -78,15 +78,14 @@ export class FactStore {
   async call<T>(lease: TaskLease, snapshot: ConfigSnapshot, system: string, input: unknown, parse: (value: unknown) => T): Promise<T> {
     const task = this.repository.read().tasks[lease.taskId]!;
     const budget = new CallBudget(this.options.now() + snapshot.routes.retain.timeoutMs,
-      Math.max(0, snapshot.budgets.retainMaxLlmCalls - task.attemptCalls),
-      Math.max(0, snapshot.budgets.maxRetainTaskTokens - task.reservedTokens), false);
+      Math.max(0, snapshot.budgets.retainMaxLlmCalls - task.calls), false);
     return this.caller.structured('retain', system, input, parse, { snapshot, budget, signal: this.options.signal,
       authorize: async () => { this.options.guard(); }, validateLive: () => { try { this.options.guard(); return true; } catch { return false; } },
-      beforeDispatch: async (stage, tokens) => {
+      beforeDispatch: async stage => {
         if (stage !== 'retain') throw new RuntimeError('fact-route-invalid');
-        this.options.guard(); await this.options.admitCall?.(lease, tokens); this.options.guard();
-        await this.queue.reserveCall(lease, tokens); this.options.guard();
-        await this.options.beforeCall?.(lease, tokens); this.options.guard();
+        this.options.guard(); await this.options.admitCall?.(lease); this.options.guard();
+        await this.queue.reserveCall(lease); this.options.guard();
+        await this.options.beforeCall?.(lease); this.options.guard();
       } });
   }
   candidates(bankKey: string, scopeKey: string, facts: readonly ExtractedFact[], snapshot: ConfigSnapshot): MemoryVersion[] {

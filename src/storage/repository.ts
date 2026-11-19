@@ -3,8 +3,14 @@ import {
   controlSchema, ledgerSchema, memoryVersionKey, provenanceSchema, ZERO_HASH,
 } from './model.js';
 import type {
-  ControlState, DeletionLedger, ForgetTarget, LedgerEntry, Provenance,
+  ControlState, DeletionLedger, ForgetTarget, LedgerEntry, MessageRecord, Provenance, SourceRecord,
 } from './model.js';
+import { assertChatMetadata, bodyFreeControl, projectChatInserts, projectChatWork, restoreWork, startupChatAuthority,
+  validateTimeline, workOwners } from './chat-state.js';
+import { MemoryChat } from './chat-memory.js';
+import { chatAffected, sourceOf } from './chat.js';
+import type { ChatMetadata, ChatMutation, ChatPersistence, ChatReadGuard, ChatReadQuery, ChatTimelineRow } from './chat.js';
+export type { ChatReadGuard, ChatTimelineRow } from './chat.js';
 
 /** A production cell is a durable storageDomain global handle, not an in-memory fallback. */
 export interface DurableCell<T> { get(): T; set(value: T): Promise<void> }
@@ -197,6 +203,7 @@ function recoverTransient(state: ControlState, ownerId: string, now: number): vo
   for (const segment of Object.values(state.segments)) {
     // No online replay after restart. Never preserve image-derived output as durable experience/history.
     if (state.replies[segment.replyId]?.imageInput || state.replies[segment.replyId]?.mergedImageInput) delete segment.text;
+    delete segment.awaitingConfirmationUntil; // Late receipts are connection-local, and never replayed across owners.
     if (segment.state === 'sending') {
       segment.state = 'unknown';
       segment.errorCode = 'restart-after-possible-submit';
@@ -443,6 +450,7 @@ function checkedControl(input: unknown): ControlState {
       if (revision !== undefined) memory.freshness = memory.coveredRevision < revision ? 'pending_refresh' : 'fresh';
     }
     validateControlInvariants(state);
+    validateTimeline(state);
     return state;
   } catch (error) {
     if (error instanceof StorageError) throw error;
@@ -458,44 +466,120 @@ export class ControlRepository {
   private storageFailed = false;
   private volatileBlocks: ForgetTarget[] = [];
   private readonly mutationProofs = new Map<string, MutationProof>();
+  private readonly memoryChat: MemoryChat | undefined;
   readonly barrier = new CommitBarrier();
   readonly fence: number;
 
   private constructor(
-    private readonly controlCell: DurableCell<ControlState>,
+    private readonly controlCell: DurableCell<ControlState> | undefined,
     private readonly ledgerCell: DurableCell<DeletionLedger>,
     private readonly owner: OwnerIdentity,
     state: ControlState, ledger: DeletionLedger,
+    private readonly chat?: ChatPersistence,
+    private readonly now: () => number = Date.now,
   ) {
+    this.memoryChat = chat ? undefined : new MemoryChat();
     this.current = freezeDeep(state);
     this.ledger = freezeDeep(ledger);
     this.fence = state.ownerFence;
   }
 
   static async open(
-    control: DurableCell<ControlState>, ledgerCell: DurableCell<DeletionLedger>, owner: OwnerIdentity,
-    options: { now?: number; restoreMode?: boolean } = {},
+    control: DurableCell<ControlState> | undefined, ledgerCell: DurableCell<DeletionLedger>, owner: OwnerIdentity,
+    options: { now?: number; restoreMode?: boolean; chat?: ChatPersistence; sourceAllowed?: (source: SourceRecord) => boolean } = {},
   ): Promise<ControlRepository> {
     if (!owner.isHeld() || !owner.ownerId) throw new StorageError('owner-lock-required');
     // No administrator click can stand in for an independently preserved latest deletion watermark.
     if (options.restoreMode) throw new StorageError('safe-backup-restore-not-supported-without-independent-latest-ledger');
-    const state = checkedControl(structuredClone(control.get()));
-    const ledger = validateLedger(structuredClone(ledgerCell.get()));
+    const chat = options.chat;
+    if (!chat && !control) throw new StorageError('control-storage-required');
+    let ledger = validateLedger(structuredClone(ledgerCell.get()));
+    const stored = chat ? chat.get() : control!.get();
+    const state = checkedControl(structuredClone(stored));
+    if (chat && (chat.legacy ? state.chatTimeline !== undefined : state.chatTimeline === undefined)) {
+      throw new StorageError('chat-control-version-invalid');
+    }
+    if (chat && !chat.legacy && (Object.values(state.messages).some(m => m.text !== undefined || m.sanitizedEventJson !== undefined)
+      || Object.values(state.segments).some(s => s.text !== undefined))) throw new StorageError('chat-control-body-invalid');
     validateControlInvariants(state);
     if (state.ledgerSequence > ledger.sequence) throw new StorageError('ledger-rollback-detected');
     const projectedHash = state.ledgerSequence === 0 ? ZERO_HASH : ledger.entries[state.ledgerSequence - 1]?.entryHash;
     if (projectedHash !== state.ledgerHeadHash) throw new StorageError('ledger-projection-mismatch');
     for (const entry of ledger.entries) projectLedgerEntry(state, entry);
+    const now = options.now ?? Date.now();
+    if (options.sourceAllowed) {
+      // A withdrawn source must have a durable ledger entry even when the first open also
+      // migrates v1. Do not erase/copy based solely on a transient configuration observation.
+      const entries: LedgerEntry[] = [];
+      for (const source of Object.values(state.sources)) {
+        if (!source.allowed || options.sourceAllowed(source)) continue;
+        const target: ForgetTarget = { kind: 'source', sourceId: source.sourceId, throughEpoch: source.sourceEpoch };
+        const previous = entries.at(-1);
+        const unsigned = { sequence: safeIncrement(previous?.sequence ?? ledger.sequence),
+          previousHash: previous?.entryHash ?? ledger.headHash,
+          operationId: `startup-revoke:${fingerprint(target)}`, target, action: 'revoke' as const, at: now };
+        const entry = { ...unsigned, entryHash: ledgerEntryHash(unsigned) };
+        entries.push(entry);
+        projectLedgerEntry(state, entry);
+      }
+      const last = entries.at(-1);
+      if (last) {
+        ledger = validateLedger({ schemaVersion: 1, sequence: last.sequence, headHash: last.entryHash, entries: [...ledger.entries, ...entries] });
+        if (!owner.isHeld()) throw new StorageError('owner-lost');
+        try { await ledgerCell.set(ledger); }
+        catch { throw new StorageError('deletion-ledger-commit-failed'); }
+      }
+    }
     state.ownerFence = safeIncrement(state.ownerFence);
     state.ownerId = owner.ownerId;
     state.ownerActive = true;
     state.revision = safeIncrement(state.revision);
-    recoverTransient(state, owner.ownerId, options.now ?? Date.now());
+    recoverTransient(state, owner.ownerId, now);
     if (!owner.isHeld()) throw new StorageError('owner-lost');
+    const repository = new ControlRepository(control, ledgerCell, owner, structuredClone(state), ledger, chat);
+    const targets = ledger.entries.map(entry => entry.target);
+    const permitted = (message: MessageRecord, provenance: Provenance): boolean =>
+      startupChatAuthority(state, message, provenance)
+      && !targets.some(target => chatAffected(provenance, target));
+    const allowed = (message: MessageRecord, provenance: Provenance): boolean => permitted(message, provenance)
+      && repository.canStoreChat(state, message, provenance);
+    let inserts: ChatMutation['inserts'];
+    let work: ChatMutation = {};
+    let deleteIds: string[] | undefined;
+    if (chat) {
+      if (chat.legacy) {
+        inserts = projectChatInserts(undefined, state, allowed, 'legacy', now);
+        work = projectChatWork(undefined, state, now, allowed);
+      } else {
+        state.chatTimeline ??= { highWater: 0, messages: {}, segments: {} };
+        deleteIds = [];
+        for (const row of chat.allMetadata()) {
+          assertChatMetadata(state, row);
+          if (!permitted(state.messages[row.messageKey!]!, row.provenance)) deleteIds.push(row.id);
+        }
+        const owners = workOwners(state, now);
+        const stale: string[] = [];
+        for (const body of chat.staged((id, provenance) => {
+          const work = owners.get(id);
+          if (work && fingerprint(work.provenance) !== fingerprint(provenance)) throw new StorageError('chat-work-closure-invalid');
+          if (work && permitted(work.message, provenance)) return true;
+          stale.push(id);
+          return false;
+        })) restoreWork(body, owners.get(body.id)!);
+        work = { unstage: stale };
+      }
+    } else {
+      // Injected cells are a test seam. Preserve their state shape, but exercise the same ordering.
+      const scratch = structuredClone(state);
+      delete scratch.chatTimeline;
+      inserts = projectChatInserts(undefined, scratch, allowed, 'legacy', now);
+      state.chatTimeline = scratch.chatTimeline;
+    }
     const checked = checkedControl(state);
-    await control.set(checked);
+    await repository.persist(checked, { ...work, ...(inserts ? { inserts } : {}), ...(deleteIds ? { deleteIds } : {}), deleteTargets: targets, trimAll: true });
     if (!owner.isHeld()) throw new StorageError('owner-lost');
-    return new ControlRepository(control, ledgerCell, owner, checked, ledger);
+    repository.current = freezeDeep(checked);
+    return repository;
   }
 
   private assertOwner(fence = this.fence): void {
@@ -559,6 +643,74 @@ export class ControlRepository {
     }
   }
 
+  private canStoreChat(state: ControlState, message: MessageRecord, provenance: Provenance): boolean {
+    try {
+      this.assertContent(state, { kind: 'content', fence: this.fence, botId: message.botId,
+        personalityId: message.personalityId, provenance }, false);
+      return true;
+    } catch { return false; }
+  }
+
+  private persist(state: ControlState, mutation: ChatMutation): Promise<void> | void {
+    if (this.chat) return this.chat.commit(bodyFreeControl(state), mutation);
+    return this.controlCell!.set(state).then(() => this.memoryChat!.apply(mutation));
+  }
+
+  /** Capture synchronously with the candidate IDs, before any session/provider wait. */
+  chatTimelineUpperBound(): number { return this.read().chatTimeline?.highWater ?? 0; }
+
+  /** Sequence is control metadata, not inferred from rows that retention may have trimmed. */
+  chatMessageSequence(messageKey: string): number | undefined {
+    const sequences = this.read().chatTimeline?.messages;
+    return sequences && Object.hasOwn(sequences, messageKey) ? sequences[messageKey] : undefined;
+  }
+
+  private authorizedChatRow(guard: ChatReadGuard, row: ChatMetadata): ChatTimelineRow | undefined {
+    this.assertOwner(guard.fence);
+    assertChatMetadata(this.current, row);
+    if (row.botId !== guard.botId || row.personalityId !== guard.personalityId || sourceOf(row) !== sourceOf(guard)) return;
+    const provenance = freezeDeep(row.provenance);
+    try { this.assertContentAllowed({ kind: 'content', fence: guard.fence, botId: guard.botId,
+      personalityId: guard.personalityId, provenance, validateLive: () => guard.validateLive(provenance) }); }
+    catch { this.assertOwner(guard.fence); return; }
+    const body = (this.chat ?? this.memoryChat!).body(row.id);
+    if (!body || body.text === undefined) throw new StorageError('retained-chat-body-missing');
+    const { botId: _bot, personalityId: _personality, conversationType: _type, conversationId: _id,
+      orderKnown: _known, ...metadata } = row;
+    return freezeDeep({ ...metadata, text: body.text,
+      ...(body.sanitizedEventJson === undefined ? {} : { sanitizedEventJson: body.sanitizedEventJson }) });
+  }
+
+  private chatWindow(guard: ChatReadGuard, query: ChatReadQuery, limit?: number): ChatTimelineRow[] {
+    this.assertOwner(guard.fence);
+    if (typeof guard.validateLive !== 'function' || [query.after, query.before, query.through].some(n => !Number.isSafeInteger(n) || n < 0)
+      || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0 || limit > 10))) throw new StorageError('invalid-chat-window');
+    if (limit === 0) return [];
+    const result: ChatTimelineRow[] = [];
+    for (const metadata of (this.chat ?? this.memoryChat!).metadata(query)) {
+      const row = this.authorizedChatRow(guard, metadata);
+      if (!row) continue;
+      result.push(row);
+      if (limit !== undefined && result.length >= limit) break;
+    }
+    return result.reverse();
+  }
+
+  readChatHistory(guard: ChatReadGuard, beforeExclusive: number, upperInclusive: number, limit = 10): ChatTimelineRow[] {
+    return this.chatWindow(guard, { scope: guard, after: 0, before: beforeExclusive, through: upperInclusive, outboundOnly: false }, limit);
+  }
+
+  readChatInterval(guard: ChatReadGuard, afterExclusive: number, beforeExclusive: number,
+    upperInclusive: number): ChatTimelineRow[] {
+    return this.chatWindow(guard, { scope: guard, after: afterExclusive, before: beforeExclusive, through: upperInclusive, outboundOnly: true });
+  }
+
+  readRetainedChatBody(guard: ChatReadGuard, id: string): string | undefined {
+    this.assertOwner(guard.fence);
+    const metadata = (this.chat ?? this.memoryChat!).byId(id, guard);
+    return metadata && this.authorizedChatRow(guard, metadata)?.text;
+  }
+
   private async commitUnlocked<T>(guard: WriteGuard, mutate: (draft: ControlState) => T): Promise<T> {
     this.assertOwner(guard.fence);
     const draft = structuredClone(this.current);
@@ -568,9 +720,19 @@ export class ControlRepository {
     this.assertOwner(guard.fence);
     assertGuardedChanges(this.current, draft, guard, this.mutationProofs);
     if (guard.kind === 'content') this.assertContent(draft, guard, false);
+    if (fingerprint(draft.chatTimeline) !== fingerprint(this.current.chatTimeline)) throw new StorageError('chat-order-is-repository-owned');
+    const allowed = (message: MessageRecord, provenance: Provenance) => this.canStoreChat(draft, message, provenance);
+    const now = this.now();
+    const inserts = projectChatInserts(this.current, draft, allowed, guard.kind, now);
+    const work = this.chat ? projectChatWork(this.current, draft, now, (message, provenance) =>
+      startupChatAuthority(draft, message, provenance)) : {};
     draft.revision = safeIncrement(draft.revision);
     const checked = checkedControl(draft);
-    try { await this.controlCell.set(checked); }
+    if (guard.kind === 'content') this.assertContent(checked, guard, false);
+    try {
+      const pending = this.persist(checked, { ...work, inserts });
+      if (pending) await pending;
+    }
     catch { this.storageFailed = true; throw new StorageError('control-commit-failed'); }
     this.current = freezeDeep(checked);
     if (!this.owner.isHeld()) {
@@ -647,8 +809,13 @@ export class ControlRepository {
         const draft = structuredClone(this.current);
         projectLedgerEntry(draft, entry);
         draft.revision = safeIncrement(draft.revision);
+        const work = this.chat ? projectChatWork(this.current, draft, this.now(), (message, provenance) =>
+          startupChatAuthority(draft, message, provenance), undefined, [target]) : {};
         const checked = checkedControl(draft);
-        try { await this.controlCell.set(checked); }
+        try {
+          const pending = this.persist(checked, { ...work, deleteTargets: [target] });
+          if (pending) await pending;
+        }
         catch { throw new StorageError('deletion-projection-commit-failed'); }
         this.current = freezeDeep(checked);
         this.volatileBlocks = this.volatileBlocks.filter(block => fingerprint(block) !== fingerprint(target));
@@ -671,8 +838,14 @@ export class ControlRepository {
       draft.ownerActive = false;
       draft.ownerFence = safeIncrement(draft.ownerFence);
       draft.revision = safeIncrement(draft.revision);
+      const now = this.now();
+      if (this.chat) for (const segment of Object.values(draft.segments)) {
+        if (segment.state === 'unknown') delete segment.awaitingConfirmationUntil;
+      }
+      const work = this.chat ? projectChatWork(this.current, draft, now, (message, provenance) =>
+        startupChatAuthority(draft, message, provenance)) : {};
       try {
-        await this.controlCell.set(checkedControl(draft));
+        await this.persist(checkedControl(draft), work);
         this.current = freezeDeep(draft);
       } catch { this.storageFailed = true; throw new StorageError('control-close-failed'); }
     });

@@ -77,7 +77,7 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
             : input.sourceKind === 'confirmed-bot-behavior' ? []
               : [{ summary: '用户向机器人问候', confidence: 'reported', inferred: false, timeliness: 'permanent-effect',
                 support: [{ evidenceId: null, quote: input.evidence?.[0]?.message }], opposition: [] }];
-          const text = config.model === 'router' ? '{"topicText":"greeting","mode":"chat","mergeable":false}'
+          const text = config.model === 'router' ? '{"items":[{"id":"m1","mode":"chat","topic":"greeting"}]}'
             : config.model === 'retain' ? JSON.stringify(retainOutput) : literalReply;
           yield { type: 'text-delta', index: 0, text };
           yield { type: 'block-end', index: 0, block: { type: 'text', text } };

@@ -14,7 +14,7 @@ const image: ImageBlock = { type: 'image', attachment: {
 } };
 const stages = ['router', 'reply'] as const;
 type Prepared = Awaited<ReturnType<LlmRuntime['prepareCall']>>;
-type Pricing = LlmRuntime['imageRequestPricing'];
+type Projection = LlmRuntime['imageRequestTarget'];
 function context(overrides: Partial<CallContext> = {}, routerConsent = true): CallContext {
   const config = parseConfig({ vision: { enabled: true, confirmImageDisclosure: true, allowedHosts: ['images.example.test'] } });
   // Calls are scoped to the immutable consent snapshot; config-schema coverage belongs to the parent suite.
@@ -25,9 +25,9 @@ function context(overrides: Partial<CallContext> = {}, routerConsent = true): Ca
   }])) as FiveRoutes;
   return { snapshot: createSnapshot(config, personality, routes, 'vision-v2'),
     budget: new CallBudget(Date.now() + 60_000, 12, 1_000_000), signal: new AbortController().signal,
-    authorize: async () => {}, images: [image], imageTokenReserve: estimateNativeImageTokens([image]), ...overrides };
+    authorize: async () => {}, images: [image], ...overrides };
 }
-function fixture(pricing?: Pricing) {
+function fixture(project?: Projection, pricing?: LlmRuntime['imageRequestPricing']) {
   const calls: GenerateOptions[] = [];
   const preparations: string[] = [];
   let epoch: object | undefined = {};
@@ -35,7 +35,8 @@ function fixture(pricing?: Pricing) {
   let outputs = ['{"ok":true}'];
   let onPrepare: ((prepared: Prepared, count: number) => Prepared | void | Promise<Prepared | void>) | undefined;
   let onStream: ((count: number) => void) | undefined;
-  const llm: Pick<LlmRuntime, 'prepareCall'> & Partial<Pick<LlmRuntime, 'imageRequestPricing'>> = {
+  const llm: Pick<LlmRuntime, 'prepareCall'> & Partial<Pick<LlmRuntime, 'imageRequestTarget' | 'imageRequestPricing'>> = {
+    ...(project ? { imageRequestTarget: project } : {}),
     ...(pricing ? { imageRequestPricing: pricing } : {}),
     prepareCall: async config => {
       preparations.push(config.model);
@@ -62,18 +63,16 @@ function fixture(pricing?: Pricing) {
 const fixed = (stage: string, code: string) => (error: unknown) => error instanceof StageError
   && error.stage === stage && error.code === code && error.message === `${stage}:${code}`;
 
-for (const stage of stages) for (const missing of ['method', 'route'] as const) {
-  test(`${stage}: missing pricing ${missing} dispatches native images using deterministic fallback`, async () => {
-    const f = fixture(missing === 'route' ? () => undefined : undefined);
-    const ctx = context();
+for (const stage of stages) for (const pricing of ['missing', 'throws'] as const) {
+  test(`${stage}: ${pricing} billing API does not gate native image requests`, async () => {
+    let lookups = 0;
+    const f = fixture(undefined, pricing === 'throws' ? () => { lookups++; throw new Error('billing disabled'); } : undefined);
+    // The old allowance would have rejected the input before dispatch.
+    const ctx = context({ budget: new CallBudget(Date.now() + 60_000, 12, 1) });
     assert.equal(await f.caller.supportsImages(stage, ctx.snapshot, ctx.signal), true);
-    assert.equal(f.caller.priceImages(stage, ctx.snapshot, ctx.images!), estimateNativeImageTokens(ctx.images!));
-    if (stage === 'reply') {
-      assert.equal(await f.caller.supportsReplyImages(ctx.snapshot, ctx.signal), true);
-      assert.equal(f.caller.priceReplyImages(ctx.snapshot, ctx.images!), estimateNativeImageTokens(ctx.images!));
-    }
-    let reserved = 0;
-    ctx.beforeDispatch = async (actualStage, tokens) => { assert.equal(actualStage, stage); reserved = tokens; };
+    if (stage === 'reply') assert.equal(await f.caller.supportsReplyImages(ctx.snapshot, ctx.signal), true);
+    const admitted: ImageStage[] = [];
+    ctx.beforeDispatch = async actualStage => { assert.equal(actualStage, stage); admitted.push(stage); };
     await f.caller.text(stage, 'trusted', { text: 'describe' }, ctx);
     assert.equal(f.calls.length, 1);
     const call = f.calls[0]!;
@@ -81,9 +80,7 @@ for (const stage of stages) for (const missing of ['method', 'route'] as const) 
     assert.strictEqual(call.messages[0]!.content[1], image);
     assert.deepEqual(call.messages[0]!.content[0], { type: 'text', text: '{"text":"describe"}' });
     assert.equal(call.tools, undefined); assert.equal(call.purpose, undefined);
-    assert.equal(reserved, estimateTextTokens('trusted') + estimateTextTokens('{"text":"describe"}')
-      + estimateNativeImageTokens([image]) + 100);
-    assert.equal(ctx.budget.reservedTokens, reserved); assert.equal(ctx.budget.calls, 1);
+    assert.deepEqual(admitted, [stage]); assert.equal(ctx.budget.calls, 1); assert.equal(lookups, 0);
   });
 }
 
@@ -96,52 +93,21 @@ test('fallback estimates a visual floor, dimensions/tile work, and structural re
   assert.equal(estimateNativeImageTokens([]), 0);
 });
 
-test('adapter pricing is preferred and uses the actual router or reply route, not reply for both', async () => {
-  const priced: string[] = [];
+test('model-bound projected dimensions inform actual input capacity, with original dimensions as fallback', async () => {
+  const projected: string[] = [];
+  const large = { ...image, attachment: { ...image.attachment, width: 8192, height: 8192 } };
+  const ctx = context({ images: [large] });
   const f = fixture((provider, model) => {
-    priced.push(`${provider}/${model}`);
-    return { priceImages: images => images.map(() => ({ visualTokens: model === 'm-router' ? 123 : 456, text: model })) };
+    projected.push(`${provider}/${model}`);
+    if (model === 'm-reply') throw new Error('projection metadata unavailable');
+    return { width: 512, height: 512, maxBytes: 1_000_000 };
   });
-  const ctx = context();
-  for (const stage of stages) {
-    const expected = (stage === 'router' ? 123 : 456) + estimateTextTokens(`m-${stage}`);
-    assert.equal(f.caller.priceImages(stage, ctx.snapshot, [image]), expected);
-    await f.caller.text(stage, 'trusted', {}, { ...ctx, imageTokenReserve: expected });
-  }
-  assert.deepEqual(priced, ['p-router/m-router', 'p-router/m-router', 'p-reply/m-reply', 'p-reply/m-reply']);
-  assert.deepEqual(f.calls.map(call => call.model), ['m-router', 'm-reply']);
-});
-
-const invalidPricing: Array<[string, Pricing]> = [
-  ['lookup throws', () => { throw new Error('PRIVATE_PROVIDER_DETAIL'); }],
-  ['lookup null', (() => null) as unknown as Pricing],
-  ['callback throws', () => ({ priceImages() { throw new Error('PRIVATE_PROVIDER_DETAIL'); } })],
-  ['missing callback', (() => ({})) as unknown as Pricing],
-  ['wrong count', () => ({ priceImages: () => [] })],
-  ['non-array', (() => ({ priceImages: () => ({ length: 1 }) })) as unknown as Pricing],
-  ...[0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER].map(visualTokens =>
-    [`visual ${visualTokens}`, (() => ({ priceImages: () => [{ visualTokens, text: '' }] })) as Pricing] as [string, Pricing]),
-  ['non-string text', (() => ({ priceImages: () => [{ visualTokens: 1, text: null }] })) as unknown as Pricing],
-  ['unbounded text', () => ({ priceImages: () => [{ visualTokens: 1, text: 'x'.repeat(131_073) }] })],
-];
-for (const stage of stages) for (const [label, pricing] of invalidPricing) {
-  test(`${stage}: ${label} is fixed image-pricing-invalid, never masked as fallback`, async () => {
-    const f = fixture(pricing); const ctx = context(); let admissions = 0;
-    // Capability is independent of pricing, including faulty pricing implementations.
-    assert.equal(await f.caller.supportsImages(stage, ctx.snapshot, ctx.signal), true);
-    assert.throws(() => f.caller.priceImages(stage, ctx.snapshot, [image]), fixed(stage, 'image-pricing-invalid'));
-    ctx.beforeDispatch = async () => { admissions++; };
-    await assert.rejects(f.caller.text(stage, 'trusted', {}, ctx), fixed(stage, 'image-pricing-invalid'));
-    assert.equal(f.calls.length, 0); assert.equal(admissions, 0); assert.equal(ctx.budget.calls, 0); assert.equal(ctx.budget.reservedTokens, 0);
-  });
-}
-
-test('adapter image total overflow and full-input overflow fail closed with a fixed pricing error', async () => {
-  const f = fixture(() => ({ priceImages: images => images.map(() => ({ visualTokens: Number.MAX_SAFE_INTEGER - 64, text: '' })) }));
-  const ctx = context({ imageTokenReserve: Number.MAX_SAFE_INTEGER });
-  assert.throws(() => f.caller.priceImages('reply', ctx.snapshot, [image, image]), fixed('reply', 'image-pricing-invalid'));
-  await assert.rejects(f.caller.text('reply', 'trusted', {}, ctx), fixed('reply', 'image-pricing-invalid'));
-  assert.equal(f.calls.length, 0); assert.equal(ctx.budget.calls, 0);
+  f.setContext(10_000);
+  await f.caller.text('router', 'trusted', {}, ctx);
+  await assert.rejects(f.caller.text('reply', 'trusted', {}, ctx), fixed('reply', 'input-budget-or-context-unobservable'));
+  assert.deepEqual(projected, ['p-router/m-router', 'p-reply/m-reply']);
+  assert.deepEqual(f.calls.map(call => call.model), ['m-router']);
+  assert.equal(ctx.budget.calls, 1);
 });
 
 for (const [field, values] of [
@@ -149,12 +115,11 @@ for (const [field, values] of [
   ['height', [0, -1, 1.5, NaN, Infinity, 8193]],
   ['bytes', [0, -1, 1.5, NaN, Infinity, 20 * 1024 * 1024 + 1]],
 ] as const) {
-  test(`invalid ${field} references are rejected with or without adapter pricing`, async () => {
-    for (const value of values) for (const pricing of [undefined, (() => ({ priceImages: () => [{ visualTokens: 1, text: '' }] })) as Pricing]) {
-      const f = fixture(pricing); const bad = { ...image, attachment: { ...image.attachment, [field]: value } };
+  test(`invalid ${field} references are rejected with or without adapter projection`, async () => {
+    for (const value of values) for (const projection of [undefined, () => ({ width: 1, height: 1, maxBytes: 100 })]) {
+      const f = fixture(projection); const bad = { ...image, attachment: { ...image.attachment, [field]: value } };
       const ctx = context({ images: [bad] });
-      assert.throws(() => f.caller.priceImages('router', ctx.snapshot, [bad]), fixed('router', 'image-pricing-invalid'));
-      await assert.rejects(f.caller.text('reply', 'trusted', {}, ctx), fixed('reply', 'image-pricing-invalid'));
+      await assert.rejects(f.caller.text('reply', 'trusted', {}, ctx), fixed('reply', 'image-input-invalid'));
       assert.equal(f.calls.length, 0); assert.equal(ctx.budget.calls, 0);
     }
   });
@@ -162,7 +127,7 @@ for (const [field, values] of [
 test('offloaded refs cannot silently become native file-path prompts', async () => {
   const f = fixture(); const bad: ImageBlock = { ...image, offloaded: true }; const ctx = context({ images: [bad] });
   assert.throws(() => estimateNativeImageTokens([bad]));
-  await assert.rejects(f.caller.text('router', 'trusted', {}, ctx), fixed('router', 'image-pricing-invalid'));
+  await assert.rejects(f.caller.text('router', 'trusted', {}, ctx), fixed('router', 'image-input-invalid'));
   assert.equal(f.calls.length, 0); assert.equal(ctx.budget.calls, 0);
 });
 
@@ -188,7 +153,7 @@ for (const stage of stages) {
     assert.equal(f.preparations.length, 0);
     f.bumpEpoch(); f.setPrepareHook(() => f.bumpEpoch());
     assert.equal(await f.caller.supportsImages(stage, ctx.snapshot, ctx.signal), false);
-    await assert.rejects(f.caller.text(stage, 'trusted', {}, ctx), fixed(stage, 'image-pricing-changed'));
+    await assert.rejects(f.caller.text(stage, 'trusted', {}, ctx), fixed(stage, 'image-capability-changed'));
     assert.equal(f.calls.length, 0); assert.equal(ctx.budget.calls, 0);
   });
   test(`${stage}: preflight observes cancellation during preparation`, async () => {
@@ -217,67 +182,58 @@ for (const stage of ['recall', 'reflect', 'retain'] as const) {
   });
 }
 
-for (const stage of stages) for (const at of ['prepare', 'pricing', 'admission', 'authorization', 'last-live'] as const) {
+for (const stage of stages) for (const at of ['prepare', 'projection', 'admission', 'authorization', 'last-live'] as const) {
   test(`${stage}: epoch changes during ${at} preserve the fallback call slot`, async () => {
-    const f = fixture(at === 'pricing' ? () => ({ priceImages: images => {
-      f.bumpEpoch(); return images.map(() => ({ visualTokens: 1, text: '' }));
-    } }) : undefined);
+    const f = fixture(at === 'projection' ? () => { f.bumpEpoch(); return { width: 32, height: 16, maxBytes: 100 }; } : undefined);
     const ctx = context({ budget: new CallBudget(Date.now() + 60_000, stage === 'reply' ? 1 : 2, 1_000_000) });
     let checks = 0; let authorizations = 0;
     if (at === 'prepare') f.setPrepareHook(() => f.bumpEpoch());
     if (at === 'admission') ctx.beforeDispatch = async () => { f.bumpEpoch(); };
     if (at === 'authorization') ctx.authorize = async () => { if (++authorizations === 2) f.bumpEpoch(); };
-    if (at === 'last-live') ctx.validateLive = () => { if (++checks === 3) f.bumpEpoch(); return true; };
-    await assert.rejects(f.caller.text(stage, 'trusted', {}, ctx), fixed(stage, 'image-pricing-changed'));
-    assert.equal(f.calls.length, 0); assert.equal(ctx.budget.calls, 0); assert.equal(ctx.budget.reservedTokens, 0);
+    if (at === 'last-live') ctx.validateLive = () => { if (++checks === 2) f.bumpEpoch(); return true; };
+    await assert.rejects(f.caller.text(stage, 'trusted', {}, ctx), fixed(stage, 'image-capability-changed'));
+    assert.equal(f.calls.length, 0); assert.equal(ctx.budget.calls, 0);
     f.setPrepareHook(undefined);
     await f.caller.text(stage, 'trusted', {}, { ...ctx, images: [], authorize: async () => {}, validateLive: () => true, beforeDispatch: async () => {} });
     assert.equal(f.calls.length, 1); assert.equal(ctx.budget.calls, 1);
   });
 }
 
-for (const stage of stages) for (const refusal of ['context', 'tokens', 'calls', 'admission', 'authorization', 'last-live', 'reserve'] as const) {
+for (const stage of stages) for (const refusal of ['context', 'calls', 'admission', 'authorization', 'last-live'] as const) {
   test(`${stage}: ${refusal} refusal never consumes a native dispatch reservation`, async () => {
     const f = fixture(); const ctx = context(); let authorizations = 0; let live = 0;
     if (refusal === 'context') f.setContext(8192);
-    if (refusal === 'tokens') ctx.budget = new CallBudget(Date.now() + 60_000, 12, 1000);
     if (refusal === 'calls') ctx.budget = new CallBudget(Date.now() + 60_000, stage === 'reply' ? 0 : 1, 1_000_000);
     if (refusal === 'admission') ctx.beforeDispatch = async () => { throw new StageError(stage, 'quota-denied'); };
     if (refusal === 'authorization') ctx.authorize = async () => { if (++authorizations === 2) throw new Error('secret authorization'); };
-    if (refusal === 'last-live') ctx.validateLive = () => ++live !== 3;
-    if (refusal === 'reserve') ctx.imageTokenReserve = 1;
-    const codes = { context: 'input-budget-or-context-unobservable', tokens: 'token-budget', calls: 'call-budget',
-      admission: 'quota-denied', authorization: 'authorization-invalid', 'last-live': 'authorization-invalid', reserve: 'image-pricing-changed' };
+    if (refusal === 'last-live') ctx.validateLive = () => ++live !== 2;
+    const codes = { context: 'input-budget-or-context-unobservable', calls: 'call-budget',
+      admission: 'quota-denied', authorization: 'authorization-invalid', 'last-live': 'authorization-invalid' };
     await assert.rejects(f.caller.text(stage, 'trusted', {}, ctx), fixed(stage, codes[refusal]));
-    assert.equal(f.calls.length, 0); assert.equal(ctx.budget.calls, 0); assert.equal(ctx.budget.reservedTokens, 0);
+    assert.equal(f.calls.length, 0); assert.equal(ctx.budget.calls, 0);
   });
 }
 
 for (const stage of stages) {
   test(`${stage}: JSON repair uses identical native refs and the same cumulative budget`, async () => {
-    const f = fixture(); const ctx = context(); f.setOutputs(['not-json', '{"ok":true}']); const reserved: number[] = [];
-    ctx.beforeDispatch = async (actual, tokens) => { assert.equal(actual, stage); reserved.push(tokens); };
+    const f = fixture(); const ctx = context(); f.setOutputs(['not-json', '{"ok":true}']); const admitted: string[] = [];
+    ctx.beforeDispatch = async actual => { assert.equal(actual, stage); admitted.push(actual); };
     const result = await f.caller.structured(stage, 'trusted', { task: 'look' }, value => value, ctx);
     assert.deepEqual(result, { ok: true }); assert.equal(f.calls.length, 2); assert.equal(ctx.budget.calls, 2);
-    assert.equal(ctx.budget.reservedTokens, reserved.reduce((a, b) => a + b, 0));
-    assert.ok(reserved[1]! > reserved[0]!);
+    assert.deepEqual(admitted, [stage, stage]);
     for (const call of f.calls) { assert.strictEqual(call.messages[0]!.content[1], image); assert.equal(call.model, `m-${stage}`); }
     const repair = f.calls[1]!.messages[0]!.content[0]; assert.ok(repair?.type === 'text');
     assert.equal(JSON.parse(repair.text).previousOutput, 'not-json');
     assert.equal(repair.text.includes(image.attachment.attachmentId), false);
   });
-  for (const limit of ['calls', 'tokens', 'context'] as const) {
+  for (const limit of ['calls', 'context'] as const) {
     test(`${stage}: repair cannot reset ${limit} limits or lose an unclaimed slot`, async () => {
       const f = fixture(); f.setOutputs(['not-json', '{"ok":true}']); const ctx = context();
       if (limit === 'calls') ctx.budget = new CallBudget(Date.now() + 60_000, stage === 'router' ? 2 : 1, 1_000_000);
-      if (limit === 'tokens') ctx.beforeDispatch = async (_stage, tokens) => {
-        // Exactly one native call fits this shared budget; repair must not get a fresh allowance.
-        if (ctx.budget.calls === 0) ctx.budget = new CallBudget(ctx.budget.deadlineAt, 12, tokens);
-      };
       if (limit === 'context') f.setPrepareHook((prepared, count) => count === 2 ? { ...prepared, context: { contextWindow: 1 } } : prepared);
       await assert.rejects(f.caller.structured(stage, 'trusted', {}, value => value, ctx), fixed(stage,
-        limit === 'calls' ? 'call-budget' : limit === 'tokens' ? 'token-budget' : 'input-budget-or-context-unobservable'));
-      assert.equal(f.calls.length, 1); assert.equal(ctx.budget.calls, 1); assert.ok(ctx.budget.reservedTokens > 8192);
+        limit === 'calls' ? 'call-budget' : 'input-budget-or-context-unobservable'));
+      assert.equal(f.calls.length, 1); assert.equal(ctx.budget.calls, 1);
     });
   }
   test(`${stage}: repair shares the original absolute parent deadline`, async t => {
@@ -301,7 +257,7 @@ for (const stage of stages) {
   });
 }
 
-test('router image repair leaves the reserved reply call and reply token allowance intact', async () => {
+test('router image repair leaves the reserved reply call intact', async () => {
   const f = fixture(); f.setOutputs(['not-json', 'reply']);
   const ctx = context({ budget: new CallBudget(Date.now() + 60_000, 2, 100_000, true, 10_000) });
   await assert.rejects(f.caller.structured('router', 'trusted', {}, value => value, ctx), fixed('router', 'call-budget'));

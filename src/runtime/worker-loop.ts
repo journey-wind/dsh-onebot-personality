@@ -9,6 +9,7 @@ import type { ConfigurationReader } from './configuration.js';
 import { reportError } from './error-log.js';
 import type { ErrorReporter } from './error-log.js';
 import type { OnlinePipeline } from './online.js';
+import { freezeGroupBatch } from './group-reply-inputs.js';
 import type { RetainTaskQueue, TaskLease } from './tasks.js';
 
 export interface DerivedWorker {
@@ -157,23 +158,48 @@ export class WorkerLoop {
     if (!message) throw new RuntimeError('online-message-missing');
     return JSON.stringify([message.botId, message.personalityId, message.conversationType, message.conversationId]);
   }
-  private pumpOnline(concurrency: number): void {
+  private pumpOnline(concurrency: number, newMessageWaitMs: number): void {
     const state = this.repository.read();
+    const now = this.now();
+    // Use durable receipt times, not sender timestamps. Every admitted message resets
+    // the quiet period; duplicates/ignored events never enter this map.
+    const latest = new Map<string, number>();
+    const chatKey = (message: { botId: string; conversationType: string; conversationId: string }) =>
+      JSON.stringify([message.botId, message.conversationType, message.conversationId]);
+    for (const message of Object.values(state.messages)) {
+      if (message.state !== 'active') continue;
+      const key = chatKey(message);
+      latest.set(key, Math.max(latest.get(key) ?? 0, message.receivedAt));
+    }
     const pending = Object.values(state.replies).filter(reply => reply.state === 'pending' && !reply.mergedInto)
       .sort((a, b) => {
         const left = state.messages[a.messageKey]; const right = state.messages[b.messageKey];
         if (!left || !right) throw new RuntimeError('online-message-missing');
         return left.receivedAt - right.receivedAt || left.sequence - right.sequence || a.replyId.localeCompare(b.replyId);
       });
+    const earliestGroup = new Map<string, number>();
+    for (const reply of pending) {
+      const message = state.messages[reply.messageKey]!;
+      if (message.conversationType !== 'group' || now >= reply.deadlineAt) continue;
+      const key = this.conversation(reply);
+      earliestGroup.set(key, Math.min(message.sequence, earliestGroup.get(key) ?? Infinity));
+    }
     for (const reply of pending) {
       if (!this.live() || this.onlineActive.size >= concurrency) return;
       const conversation = this.conversation(reply);
       if (this.conversations.has(conversation) || this.onlineActive.has(reply.replyId)) continue;
+      const message = state.messages[reply.messageKey]!;
+      // Expired jobs must still reach Online.run for cancellation, even in a busy chat.
+      // Waiting jobs do not occupy an online slot or start router/topic analysis.
+      if (now < reply.deadlineAt && now - (latest.get(chatKey(message)) ?? message.receivedAt) < newMessageWaitMs) continue;
+      const group = message.conversationType === 'group' && now < reply.deadlineAt;
+      if (group && earliestGroup.get(conversation) !== message.sequence) continue;
+      const batch = group ? freezeGroupBatch(this.repository, reply, now) : undefined;
       this.conversations.add(conversation);
       // Do not filter expiry: Online.run owns durable cancellation and must see expired queued jobs.
       // Do not resume generating/prepared/sending jobs: repository startup handles no-replay recovery.
       const operation = Promise.resolve().then(async () => {
-        if (this.live()) await this.online.run(reply.replyId);
+        if (this.live()) await this.online.run(reply.replyId, batch);
       }).catch(() => { this.note('online-worker-failed'); }).finally(() => {
         this.onlineActive.delete(reply.replyId); this.conversations.delete(conversation); this.requestTick();
       });
@@ -279,11 +305,12 @@ export class WorkerLoop {
   private async tick(): Promise<void> {
     if (!this.live()) return;
     const { config } = this.options.readConfiguration();
-    if (!bounded(config.budgets.onlineConcurrency, 1, 64) || !bounded(config.memory.cleanupBatch, 1, 500)
+    if (!bounded(config.budgets.onlineConcurrency, 1, 64) || !bounded(config.budgets.newMessageWaitMs, 0, 600_000)
+      || !bounded(config.memory.cleanupBatch, 1, 500)
       || !bounded(config.memory.retryInitialMs, 1, 3_600_000) || !bounded(config.memory.retryMaxMs, config.memory.retryInitialMs, 3_600_000)) {
       throw new RuntimeError('invalid-worker-configuration');
     }
-    this.pumpOnline(config.budgets.onlineConcurrency);
+    this.pumpOnline(config.budgets.onlineConcurrency, config.budgets.newMessageWaitMs);
     if (this.options.cleanupTopics) this.launchAuxiliary(this.topicCleanup, this.options.cleanupTopics,
       config.memory.retryInitialMs, config.memory.retryMaxMs);
     // Auxiliary lanes are single-flight, bounded and independently retried, with NO retain LLM quota charge.

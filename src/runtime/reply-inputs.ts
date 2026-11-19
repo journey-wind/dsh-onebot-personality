@@ -17,11 +17,11 @@ export interface ReplyInputSelection {
   mode: 'chat' | 'recall' | 'reflect';
   analyses: ReadonlyMap<string, MessageAnalysis>;
 }
-function sameConversation(a: MessageRecord, b: MessageRecord): boolean {
+export function sameConversation(a: MessageRecord, b: MessageRecord): boolean {
   return a.botId === b.botId && a.personalityId === b.personalityId
     && a.conversationType === b.conversationType && a.conversationId === b.conversationId;
 }
-function compatible(a: ConfigSnapshot, b: ConfigSnapshot): boolean {
+export function compatible(a: ConfigSnapshot, b: ConfigSnapshot): boolean {
   const { id: _a, createdAt: _at, ...left } = a;
   const { id: _b, createdAt: _bt, ...right } = b;
   return fingerprint(left) === fingerprint(right);

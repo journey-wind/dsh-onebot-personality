@@ -4,9 +4,9 @@
 
 ## 可靠入队
 
-[Ingress](../src/runtime/ingress.ts) 在已核验连接身份、allowlist 和当前配置 revision 之后解析人格及五路模型快照。先检查队列、收件箱字节及真实磁盘探测，再由一个 content-guarded 聚合提交写入 Message、Snapshot、RetainTask 和可选 ReplyJob。source/bank 的无正文元数据可先创建；正文提交失败不能留下半条消息、半个快照或孤立任务。
+[Ingress](../src/runtime/ingress.ts) 在已核验连接身份、allowlist 和当前配置 revision 之后解析人格及五路模型快照。先检查队列、收件箱字节及真实磁盘探测，再由一个 content-guarded 聚合提交写入 Message、Snapshot、RetainTask 和 ReplyJob。source/bank 的无正文元数据可先创建；正文提交失败不能留下半条消息、半个快照或孤立任务。
 
-- 群普通消息只产生 retain；当前人格名称/别名或准确 @ 本机器人才产生回复 job。私聊必须在允许列表。
+- 允许列表内的正常群聊和私聊消息均产生 retain 和回复 job，不再匹配人格名称、别名或 @ 目标；身份核验、去重和其他入口限制不变。
 - 去重键由可信协议规范化生成，bodyHash 由宿主在脱敏前对**消息内容字段**计算，不对认证头或完整网络环境计算。相同键不同正文只保存有限 hash/计数冲突审计，不覆盖旧正文。
 - 收件箱配额统计正文与保留事件 JSON 的 UTF-8 字节，不拿字符串长度冒充字节。容量检查在事务内重复，避免并发越限。
 - 未知磁盘健康/低空间/写失败进入 paused 状态，并暴露已知丢弃计数；OneBot 正向 WS 没有业务 ACK 或可保证的背压，不能承诺上游补发。
@@ -20,7 +20,7 @@
 
 - 全局按原快照并发上限领取；同 bank 派生任务串行，独立 raw 可以并行。
 - 每次领取增加独立 leaseToken；即使同一个 owner 内租约过期重领，旧回包也不能保存 checkpoint/正文。
-- 调用/格式修复先持久预留预算。attemptCalls 随新 attempt 清零，但累计 calls、reservedTokens、retryCount 和失败历史不清零。
+- 每次调用（包括格式修复）在派发前持久计数。`attemptCalls` 随新 attempt 清零，但原快照的 `retainMaxLlmCalls` 限制任务累计 `calls`，重试或重新调度不清零。旧 `reservedTokens` 可保留读取，不参与准入。
 - 初次失败后最多再试配置的次数；指数退避带抖动。dead-letter 的显式 host retry 保留原路由和历史；cancelled/遗忘任务不能直接复活。
 - 在线拥塞时暂停领取新 retain；[本地配额、在线容量预留与 worker loop](runtime-lifecycle.md) 已挂载到Host入口，并通过隔离Native生命周期/运行验证；不表示已在当前profile启用。
 

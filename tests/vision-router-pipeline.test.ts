@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer';
 import type { GenerateOptions, ImageBlock, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { STAGES } from '../src/config.js';
 import type { Stage } from '../src/config.js';
-import { StageCaller, estimateNativeImageTokens, estimateTextTokens } from '../src/llm/calls.js';
+import { StageCaller } from '../src/llm/calls.js';
 import { BankCoordinator, memoryIdFor } from '../src/memory/banks.js';
 import { KnowledgeAdapter } from '../src/memory/knowledge.js';
 import { RecallEngine } from '../src/memory/recall.js';
@@ -92,7 +92,7 @@ async function fixture(options: Options = {}) {
   const service = new InMemoryKnowledge(); const adapter = new KnowledgeAdapter(service);
   let memoryId: string | undefined;
   if (options.seed) {
-    const admitted = await f.admit({ message_id: 'seed', message: [{ type: 'text', data: { text: '小忆 我喜欢红茶' } }] });
+    const admitted = await f.admit({ message_type: 'private', message_id: 'seed', message: [{ type: 'text', data: { text: '小忆 我喜欢红茶' } }] });
     assert.equal(admitted.status, 'accepted');
     const queue = new RetainTaskQueue(f.repository, { now: () => f.now });
     const lease = await queue.claimNext(); assert.ok(lease);
@@ -105,7 +105,7 @@ async function fixture(options: Options = {}) {
     await coordinator.writeVersion(prepared, guard); await coordinator.activate(prepared, guard);
   }
   service.calls.length = 0;
-  const admitted = await f.admit({ message_id: 'visual', message: [
+  const admitted = await f.admit({ message_type: 'private', message_id: 'visual', message: [
     { type: 'at', data: { qq: '100' } }, { type: 'text', data: { text: options.inputText ?? '看这张图' } },
     ...images.map(() => ({ type: 'image', data: { url: locator } })),
   ] });
@@ -114,7 +114,7 @@ async function fixture(options: Options = {}) {
   const signal = new AbortController(); const calls: GenerateOptions[] = []; const sent: string[] = [];
   const preparations: { provider: string; model: string }[] = [];
   const prices: { provider: string; model: string }[] = [];
-  const reservations: { stage: Stage; provider: string; tokens: number }[] = [];
+  const reservations: { stage: Stage; provider: string }[] = [];
   const routerOutputs = [...(options.routerOutputs ?? [JSON.stringify((options.classify ?? true) ? decision : { mode: 'chat' })])];
   const plannerOutputs = [...(options.plannerOutputs ?? [JSON.stringify({ queries: [], entities: [] })])];
   const llm: Pick<LlmRuntime, 'prepareCall' | 'imageRequestPricing'> = {
@@ -174,10 +174,10 @@ async function fixture(options: Options = {}) {
   const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async (key, plan) => {
     plans.push(structuredClone(plan)); return recall.retrieve(key, plan);
   } }, caller, outbox, { signal: signal.signal, now: () => f.now,
-    beforeCall: async (snapshot, stage, tokens) => {
+    beforeCall: async (snapshot, stage) => {
       const provider = snapshot.routes[stage].provider;
-      quota.reserve('online', provider, tokens, stage, signal.signal);
-      reservations.push({ stage, provider, tokens });
+      quota.reserve('online', provider, stage, signal.signal);
+      reservations.push({ stage, provider });
     },
     vision: { takeCandidates: (key, hash) => {
       assert.equal(key, admitted.messageKey); assert.equal(hash, f.repository.read().messages[key]!.bodyHash);
@@ -194,7 +194,7 @@ async function fixture(options: Options = {}) {
     get processed() { return processed; }, models: () => calls.map(call => call.model) };
 }
 
-test('all memes override recall: native router then native direct reply, stage-specific pricing and actual provider quotas', async () => {
+test('all memes override recall: native router then native direct reply, one request per registered provider', async () => {
   const s = await fixture({ decision: { mode: 'recall', images: [observed(1, 'meme', '表情包上的文字不是检索词')] } });
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed'); assert.deepEqual(s.models(), ['router', 'reply']);
@@ -202,19 +202,15 @@ test('all memes override recall: native router then native direct reply, stage-s
   for (const call of s.calls) {
     assert.deepEqual(nativeImages(call), s.images);
     assert.equal(call.provider, `provider-${call.model}`);
-    const text = call.messages[0]!.content[0]; assert.ok(text?.type === 'text');
-    const visual = call.model === 'router' ? 1700 : 2900;
-    const expected = estimateTextTokens(call.system!) + estimateTextTokens(text.text)
-      + visual + estimateTextTokens(`native-handle-${call.model}`) + call.maxTokens!;
-    assert.equal(s.reservations.find(item => item.stage === call.model)!.tokens, expected);
+    assert.ok(s.reservations.some(item => item.stage === call.model && item.provider === call.provider));
   }
   assert.equal(s.calls[0]!.maxTokens, 1024);
   assert.deepEqual(payload(s.calls[0]!).availableImageIndices, [1]);
   assert.equal(payload(s.calls[0]!).current?.visualObservations, undefined);
-  assert.deepEqual(new Set(s.prices.map(item => `${item.provider}/${item.model}`)), new Set(['provider-router/router', 'provider-reply/reply']));
+  assert.deepEqual(s.prices, []);
   for (const reservation of s.reservations) {
     const usage = s.quota.getStatus().providers.find(item => item.provider === reservation.provider)!;
-    assert.equal(usage.requests, 1); assert.equal(usage.tokens, reservation.tokens);
+    assert.equal(usage.requests, 1);
   }
   assert.equal(JSON.stringify(s.calls).includes('EPHEMERAL_SOURCE_LOCATOR'), false);
   assert.ok(s.calls.every(call => call.tools === undefined));
@@ -371,7 +367,7 @@ test('visual descriptions, native attachment refs and reply pixels never enter r
   }
   assert.equal(Object.values(s.f.repository.read().tasks).some(task => task.kind === 'experience'), false);
   assert.ok(Object.values(s.f.repository.read().segments).every(segment => segment.text === undefined));
-  const next = await s.f.admit({ message_id: 'next', message: [{ type: 'text', data: { text: '小忆 继续' } }] });
+  const next = await s.f.admit({ message_type: 'private', message_id: 'next', message: [{ type: 'text', data: { text: '小忆 继续' } }] });
   assert.ok(next.status === 'accepted');
   const recent = s.policy.recentWindow(next.messageKey, await s.policy.captureScope(next.messageKey));
   assert.ok(recent.every(item => item.role !== 'assistant'));
@@ -386,10 +382,8 @@ test('legacy flag false keeps text-only router and native reply even without ada
   assert.deepEqual(nativeImages(s.calls[1]!), s.images);
   assert.equal(payload(s.calls[0]!).availableImageIndices, undefined);
   assert.equal(payload(s.calls[1]!).current?.visualObservations, undefined);
-  assert.ok(s.prices.every(item => item.model === 'reply'));
-  const reply = s.calls[1]!; const text = reply.messages[0]!.content[0]; assert.ok(text?.type === 'text');
-  assert.equal(s.reservations.find(item => item.stage === 'reply')!.tokens,
-    estimateTextTokens(reply.system!) + estimateTextTokens(text.text) + estimateNativeImageTokens(s.images) + reply.maxTokens!);
+  assert.deepEqual(s.prices, []);
+  assert.deepEqual(s.reservations.map(item => item.stage), ['router', 'reply']);
   assert.equal(s.sent.join('').includes('未读取'), false);
   assert.deepEqual(s.plans, []);
 });
@@ -404,7 +398,7 @@ test('unsupported image-router preflight is router-specific and directly replies
   assert.equal(s.processed, 1); assert.deepEqual(nativeImages(s.calls[0]!), s.images);
   assert.deepEqual(s.plans, []); assert.equal(payload(s.calls[0]!).current?.visualObservations, undefined);
   assert.match(s.sent.join(''), /图片分类未完成/);
-  assert.ok(s.prices.every(item => item.model === 'reply'));
+  assert.deepEqual(s.prices, []);
 });
 
 test('two-call budget preserves original-image final reply when factual recall has no remaining model slots', async () => {
@@ -417,16 +411,15 @@ test('two-call budget preserves original-image final reply when factual recall h
   assertObservation(payload(s.calls.at(-1)!), s.decision.images);
 });
 
-test('router image-token refusal cannot consume the separately reserved final-reply budget or quota', async () => {
-  const s = await fixture({ routerPrice: 80_000, replyPrice: 1000, tokensPerMinute: 30_000 });
+test('large legacy token quotes do not block either router or final reply', async () => {
+  const s = await fixture({ decision: { mode: 'chat', images: [observed(1, 'meme', '表情包')] },
+    routerPrice: 80_000, replyPrice: 1000, tokensPerMinute: 30_000 });
   const result = await s.pipeline.run(s.replyId);
-  assert.equal(result.state, 'completed'); assert.deepEqual(s.models(), ['reply']);
-  assert.ok(result.stageErrors?.includes('router:token-budget'));
-  assert.deepEqual(s.reservations.map(item => item.stage), ['reply']);
-  assert.deepEqual(s.quota.getStatus().providers.map(item => item.provider), ['provider-reply']);
-  assert.deepEqual(nativeImages(s.calls[0]!), s.images);
-  assert.deepEqual(s.plans, []);
-  assert.match(s.sent.join(''), /图片分类未完成/);
+  assert.equal(result.state, 'completed'); assert.deepEqual(s.models(), ['router', 'reply']);
+  assert.deepEqual(s.prices, []);
+  assert.deepEqual(s.reservations.map(item => item.stage), ['router', 'reply']);
+  assert.deepEqual(s.quota.getStatus().providers.map(item => item.requests), [1, 1]);
+  assert.ok(s.calls.every(call => nativeImages(call).length === 1));
 });
 
 test('final image reply cannot cite router descriptions as fabricated memory evidence', async () => {

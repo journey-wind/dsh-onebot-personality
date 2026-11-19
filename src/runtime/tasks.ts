@@ -100,16 +100,13 @@ export class RetainTaskQueue {
   }
 
   /** Persisted BEFORE each retain call, including format repairs, under the original snapshot. */
-  async reserveCall(lease: TaskLease, estimatedTokens: number): Promise<void> {
-    if (!Number.isSafeInteger(estimatedTokens) || estimatedTokens < 1) throw new RuntimeError('invalid-token-reservation');
+  async reserveCall(lease: TaskLease): Promise<void> {
     await this.repository.transact(this.guard(lease), draft => {
       const task = draft.tasks[lease.taskId]!;
       const snapshot = draft.snapshots[task.snapshotId]!;
-      if (task.attemptCalls >= snapshot.budgets.retainMaxLlmCalls) throw new RuntimeError('retain-attempt-call-budget');
-      if (task.reservedTokens + estimatedTokens > snapshot.budgets.maxRetainTaskTokens) throw new RuntimeError('retain-task-token-budget');
+      if (task.calls >= snapshot.budgets.retainMaxLlmCalls) throw new RuntimeError('retain-task-call-budget');
       task.attemptCalls = increment(task.attemptCalls);
       task.calls = increment(task.calls);
-      task.reservedTokens += estimatedTokens;
     });
   }
 

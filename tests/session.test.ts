@@ -64,7 +64,8 @@ class Transport implements RuntimeTransport {
 }
 class Knowledge extends InMemoryKnowledge { closed = 0; close() { this.closed++; } }
 async function fixture(input: Record<string, unknown> = {}, inlineWatch = false, providerQuota?: ProviderQuota, reportError?: ErrorReporter, reportResponse?: ResponseReporter) {
-  const f = await runtimeFixture(input);
+  const f = await runtimeFixture({ ...input,
+    budgets: { newMessageWaitMs: 0, ...(input.budgets as Record<string, unknown> | undefined) } });
   let current = f.current; let scopeLive = true;
   const scheduler = new Scheduler(f); const external = new AbortController(); const knowledge = new Knowledge();
   let transport: Transport | undefined; let notify: (() => void) | undefined; let unwatch = 0;
@@ -82,7 +83,10 @@ async function fixture(input: Record<string, unknown> = {}, inlineWatch = false,
           eventTime: { expression: '', precision: 'unknown', ambiguous: true }, entities: [], relations: [] })) }
           : [{ summary: '用户报告一条普通陈述', confidence: 'reported', inferred: false, timeliness: 'long-lived',
             support: [{ evidenceId: null, quote: input.evidence[0].message }], opposition: [] }];
-        const text = config.model === 'router' ? '{"mode":"chat"}' : config.model === 'retain' ? JSON.stringify(retainOutput) : output;
+        const text = config.model === 'router' ? JSON.stringify({ items: (input.items as { id: string; contextOnly?: true }[])
+          .filter(item => !item.contextOnly).map(({ id }) => id === 'm1'
+            ? { id, mode: 'chat', topic: 'greeting' } : { id, mode: 'unrelated' }) })
+          : config.model === 'retain' ? JSON.stringify(retainOutput) : output;
         yield { type: 'text-delta', index: 0, text }; yield { type: 'block-end', index: 0, block: { type: 'text', text } };
         yield { type: 'finish', reason: { kind: 'stop' } };
       },
@@ -119,9 +123,22 @@ test('composition is inert, disabled start has no connection/model/knowledge/wor
   assert.equal(s.scheduler.pending.size, 0); await s.session.stop();
 });
 
+test('session starts router only after five seconds without new messages', async t => {
+  const s = await fixture({ budgets: { newMessageWaitMs: 5000 } });
+  t.after(() => s.session.stop()); await s.session.start();
+  await s.transport.event('小忆 hello', 'first');
+  for (let i = 0; i < 16; i++) await s.scheduler.tick();
+  assert.deepEqual(s.calls, []);
+  await s.transport.event('ordinary follow-up', 'second');
+  for (let i = 0; i < 19; i++) await s.scheduler.tick();
+  assert.deepEqual(s.calls, []); assert.equal(s.session.getStatus().workers.onlineActive, 0);
+  await s.scheduler.tick();
+  assert.deepEqual(s.calls, ['router', 'reply']); assert.deepEqual(s.transport.sent, ['hello']);
+});
+
 test('owned session connects only on start, normalizes/commits ingress then runs online and confirmed experience', async () => {
   const s = await fixture(); await s.session.start(); assert.equal(s.transport.started, 1);
-  await s.transport.event('小忆 hello');
+  await s.transport.event('ordinary hello');
   assert.equal(Object.keys(s.f.control.get().messages).length, 1);
   assert.deepEqual(s.calls, []); assert.equal(s.transport.sent.length, 0);
   await s.scheduler.tick();
@@ -138,7 +155,7 @@ test('session forwards the response logger to its shared online and retain calle
   t.after(() => s.session.stop());
   await s.session.start();
   await s.transport.event('小忆 hello'); await s.scheduler.tick();
-  assert.deepEqual(rows, [['router', '{"mode":"chat"}'], ['reply', 'hello']]);
+  assert.deepEqual(rows, [['router', '{"items":[{"id":"m1","mode":"chat","topic":"greeting"}]}'], ['reply', 'hello']]);
   assert.deepEqual(s.transport.sent, ['hello']);
   for (let i = 0; i < 8 && !rows.some(([stage]) => stage === 'retain'); i++) await s.scheduler.tick();
   assert.ok(rows.some(([stage, output]) => stage === 'retain' && output === '[]'));
@@ -184,13 +201,13 @@ test('withdrawal audit failure rejects stop, blocks reads, and never claims a su
 
 test('borrowed provider quota survives stopped/replaced sessions without resetting or closing its rolling window', async () => {
   const config = parseConfig(); const quota = new ProviderQuota({ readLimits: () => config.budgets, now: () => 1000 });
-  quota.reserve('online', 'registered-provider', 100, 'router');
+  quota.reserve('online', 'registered-provider', 'router');
   for (let i = 0; i < 2; i++) {
     const s = await fixture({ onebot: { enabled: false, expectedSelfId: '100' } }, false, quota);
     await s.session.start(); await s.session.stop();
     assert.equal(quota.getStatus().stopped, false);
     assert.equal(quota.getStatus().providers[0]!.requests, i + 1);
-    quota.reserve('online', 'registered-provider', 100, 'router');
+    quota.reserve('online', 'registered-provider', 'router');
   }
   quota.stop(); assert.equal(quota.getStatus().stopped, true);
 });
@@ -270,7 +287,11 @@ test('internal scheduler stop cancels coordinator deadline timers but retains un
   const held = new Promise<void>(resolve => { finish = resolve; });
   s.knowledge.beforeAdd = async () => { entered = true; await held; };
   s.enableRetainFacts();
-  await s.session.start(); await s.transport.event('ordinary retained-only statement');
+  await s.session.start(); await s.transport.event('ordinary statement');
+  // Isolate coordinator shutdown after online completion; ordinary messages now also queue a reply.
+  await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
+    for (const reply of Object.values(draft.replies)) reply.state = 'completed';
+  });
   for (let i = 0; i < 8 && !entered; i++) await s.scheduler.tick();
   assert.equal(entered, true);
   assert.ok(Object.values(s.f.control.get().intents).some(intent => intent.externalWrite === 'in_flight'));

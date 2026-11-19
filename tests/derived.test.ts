@@ -67,7 +67,7 @@ function fakeModel() {
 async function fixture(input: Record<string, unknown> = {}) {
   const runtime = await runtimeFixture({ allow: { groupIds: ['300', '301'], privateUserIds: ['200'] },
     models: Object.fromEntries(STAGES.map(stage => [stage, { selection: 'explicit', provider: `original-${stage}`, model: `model-${stage}` }])),
-    budgets: { evidenceMaxTokens: 16384, maxRetainTaskTokens: 1_000_000 }, ...input });
+    budgets: { evidenceMaxTokens: 16384 }, ...input });
   const service = new InMemoryKnowledge(); const adapter = new KnowledgeAdapter(service); const timers = new ManualDeadlines();
   const queue = new RetainTaskQueue(runtime.repository, { now: () => runtime.now, random: () => 0.5 });
   const banks = new BankCoordinator(runtime.repository, adapter, { now: () => runtime.now, schedule: timers.schedule });
@@ -299,7 +299,7 @@ test('CAS conflicts discard stale output instead of recycling it forever', async
   });
   await assert.rejects(f.manager().run(lease), /derived-cas-recompute-limit/); assert.equal(templateCalls(f).length, 2);
   const task = f.runtime.repository.read().tasks[lease.taskId]!;
-  assert.equal(task.checkpoint.derivedFacts, undefined); assert.equal(task.checkpoint.factBatch, undefined); assert.ok(task.reservedTokens > 0);
+  assert.equal(task.checkpoint.derivedFacts, undefined); assert.equal(task.checkpoint.factBatch, undefined); assert.ok(task.calls > 0);
 });
 
 test('equivalent template metadata does not replace a version held by an online reader', async () => {

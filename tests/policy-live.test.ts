@@ -439,11 +439,20 @@ test('recent window uses committed pending-retain inbound, filters private-deriv
   const oldReply = currentReply(f, old);
   const provenance = combine(rawProvenance(f.repository.read().messages[old]!), rawProvenance(f.repository.read().messages[privateKey]!));
   await f.repository.transact({ kind: 'content', fence: f.repository.fence, botId: '100', personalityId: 'assistant-main', provenance }, draft => {
-    draft.replies[oldReply.replyId]!.provenance = provenance; draft.replies[oldReply.replyId]!.state = 'completed';
+    draft.replies[oldReply.replyId]!.provenance = provenance; draft.replies[oldReply.replyId]!.state = 'sending';
     draft.segments['old-success'] = { segmentId: 'old-success', replyId: oldReply.replyId, index: 0,
-      provenance, bodyHash: fingerprint('PRIVATE-DERIVED ROBOT MARKER'), text: 'PRIVATE-DERIVED ROBOT MARKER', state: 'succeeded' };
+      provenance, bodyHash: fingerprint({ encoding: 'outbox-text-v1', text: 'PRIVATE-DERIVED ROBOT MARKER' }),
+      text: 'PRIVATE-DERIVED ROBOT MARKER', state: 'sending' };
     draft.segments['old-unknown'] = { segmentId: 'old-unknown', replyId: oldReply.replyId, index: 1,
       provenance, bodyHash: fingerprint('UNKNOWN ROBOT MARKER'), text: 'UNKNOWN ROBOT MARKER', state: 'unknown' };
+  });
+  await f.repository.transact({ kind: 'content', fence: f.repository.fence, botId: '100', personalityId: 'assistant-main', provenance }, draft => {
+    draft.replies[oldReply.replyId]!.state = 'completed';
+    const segment = draft.segments['old-success']!;
+    Object.assign(segment, { state: 'succeeded', qqMessageId: 'confirmed-bot-message', confirmedAt: f.now, experienceTaskId: 'history-experience' });
+    const retain = Object.values(draft.tasks).find(task => task.messageKey === old)!;
+    const { messageKey: _messageKey, ...base } = retain;
+    draft.tasks['history-experience'] = { ...base, taskId: 'history-experience', kind: 'experience', segmentId: segment.segmentId, provenance };
   });
   const { policy } = policyFor(f);
   const sharedCurrent = await admit(f, { message_id: 'shared-current' });

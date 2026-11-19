@@ -78,7 +78,8 @@ async function fixture(t: TestContext, hooks: Hooks = {}) {
   const providers = [provide(ctx)]; await providers[0]!.fiber.await();
   const observer = observeAttachmentLifetime(ctx); await observer.ready();
   const lease = observer.capture(); assert.ok(lease);
-  const f = await runtimeFixture({ vision: { enabled: true, confirmImageDisclosure: true, allowedHosts: ['images.example.test'] } });
+  const f = await runtimeFixture({ budgets: { newMessageWaitMs: 0 },
+    vision: { enabled: true, confirmImageDisclosure: true, allowedHosts: ['images.example.test'] } });
   const raster = await sharp({ create: { width: 3, height: 2, channels: 3, background: '#a03070' } }).png().toBuffer();
   const calls: GenerateOptions[] = []; const sent: string[] = []; const downloads: string[] = [];
   const timers = new Set<() => void>(); const epoch = Object.freeze({});
@@ -92,7 +93,7 @@ async function fixture(t: TestContext, hooks: Hooks = {}) {
         retryPolicy: { mode: 'normal', maxRetries: 0, retryableCodes: [], initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 },
         stream: async function* (request): AsyncIterable<StreamChunk> {
           calls.push(request);
-          const text = config.model === 'router' ? '{"mode":"chat"}' : config.model === 'retain' ? '{"facts":[]}' : 'safe-image-answer';
+          const text = config.model === 'router' ? '{"items":[{"id":"m1","mode":"chat","topic":"image"}]}' : config.model === 'retain' ? '{"facts":[]}' : 'safe-image-answer';
           yield { type: 'text-delta', index: 0, text }; yield { type: 'block-end', index: 0, block: { type: 'text', text } };
           yield { type: 'finish', reason: { kind: 'stop' } };
         },
@@ -229,8 +230,8 @@ for (const kind of ['fixed', 'unknown'] as const) {
 
 test('unknown image preflight failure gets its phase code without leaking provider body or URL', { timeout: 10_000 }, async t => {
   let first = true;
-  const s = await fixture(t, { prepareCall: () => {
-    if (!first) return; first = false;
+  const s = await fixture(t, { prepareCall: model => {
+    if (!first || model !== 'reply') return; first = false;
     throw Object.assign(new Error(`${SECRET} https://private.test/?token=${SECRET}`, { cause: new Error(SECRET) }), { code: `image-${SECRET}` });
   } });
   await s.event('unknown-preflight'); await s.tick(); await s.done();

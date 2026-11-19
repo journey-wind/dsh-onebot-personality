@@ -18,15 +18,15 @@
 
 ProviderQuota 只计本插件向已注册 provider ID 的调用预留，不存正文、凭据、URL或模型输出。注册/解析由上游路由核验，不能传模型自选 endpoint。
 
-滚动60秒：online 配置作为合并上限；retain 另受自身配置与合并容量一半的较小值约束，给在线保留容量。活实例内修改限额或 model 不清零旧窗口；临时不足返回可再试时刻，单请求永远放不下则明确 quota-request-exceeds-window。
+按请求次数滚动计数（60 秒）：online 配置作为合并上限；retain 另受自身配置与合并上限一半（向下取整）的较小值约束，给在线保留容量。修改限额或 model 不清零旧窗口；临时不足返回容纳一次请求的可再试时刻。合并上限为 1 时，不接受后台请求。模型上下文检查与请求限流相互独立，不使用本地 Token 配额。
 
-admitCall 在后台任务持久调用/token 预留之前。仅容量等待经 queue.defer 不消耗失败重试次数/任务终身调用成本；真正 dispatch 前仍持久 reserveCall，格式修复一样计费。
+`admitCall` 在后台任务持久记录调用之前。等待准入经 `queue.defer` 重新调度，不消耗失败重试次数或累计调用额度；真正派发前由 `reserveCall` 核验租约并持久计数，格式修复也计一次。
 
-Native Host controller 的配置重建会借用同一个 ProviderQuota，session.stop 不关闭/清零借用计数，已由跨两次 session 的实测验证。它仍不是供应商账单、跨进程/别名或其它插件的全局限流；整个插件/dependency scope 重建或进程重启的内存窗口不保证连续，需要跨重启严格计账时须另加持久预算。任务自身累计成本在控制库保留，不因手动 retry 清零。
+Native Host controller 的配置重建会借用同一个 ProviderQuota，session.stop 不关闭/清零借用计数，已由跨两次 session 的实测验证。它仍不是供应商账单、跨进程/别名或其它插件的全局限流；整个插件/dependency scope 重建或进程重启的内存窗口不保证连续，需要跨重启严格计账时须另加持久预算。任务自身累计调用次数保存在控制库，不因重试或重新调度清零。
 
 ## Worker loop
 
-- 显式 start 才调度；同 bot/人格/会话只占一个在线槽，持有到完整 Outbox completion，跨会话用在线并发池。
+- 显式 start 才调度；同 bot/人格/会话只占一个在线槽，持有到完整 Outbox completion，跨会话用在线并发池。新任务先等同一群聊/私聊静默 `budgets.newMessageWaitMs`（默认5秒），新入站消息重新计时；等待不占在线槽，最迟在静默到期后的下一个调度 tick 启动。原在线绝对截止时间不延长。
 - 不重放 generating/prepared/sending；过期 pending 交在线管线取消。后台池独立；在线有压力时暂停新 retain 领取，原快照并发与同 bank 派生串行仍由持久队列核对。
 - 默认120秒 lease、30秒 heartbeat。旧 lease/owner 回包不能保存正文；已失效但未结算的外部工作仍占本地槽，不伪称取消。
 - 只管理自己的 timer 和 promise；enqueue/维护独立退避，不消耗 retain 模型重试。停止不等待可能永不返回的供应商请求。

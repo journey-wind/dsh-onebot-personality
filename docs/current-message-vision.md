@@ -53,28 +53,25 @@ classifyWithRouter=true：router（原图＋文字）
 
 `allowedHosts` 只能填写域名，例如 `images.example.com`（只是格式示例，不是 QQ 图片域名）；不带 `https://`、路径、参数、端口、用户信息、IP、通配符或尾随点。大小写/空白不规范和重复项会拒绝。国际域名先转换为规范小写 ASCII/Punycode。允许列表不能绕过 DNS、公网地址及重定向检查。
 
-## 图片预算 / Image budget
+## 图片输入容量 / Image input capacity
 
-- 优先使用实际 router/reply 路由提供的 `imageRequestPricing`。**接口不存在或返回 undefined 不等于不支持图片**，此时采用明确的启发式预算估算，不再因此禁用 Codex 等图片适配器。
-- 缺少专用计价时，每图预留：
-  `max(8192, 128 + 256 × ceil(width/512) × ceil(height/512)) + estimateTextTokens(JSON.stringify(ImageBlock))`。
-  最后一项采用本插件的 UTF-8 字节加固定开销估算；不是只把很小的附件引用 JSON 当作全部视觉费用。
-- 该值是**预算预留估算，不是供应商精确 Token 数、账单或实际用量上界保证**。专用计价存在但抛错、返回数量错误、非正数/溢出等时拒绝并记录 `image-pricing-invalid`，不会掩盖错误而悄悄回退。
-- router 和 reply **每次实际派发**分别按自己的路由估价，并计入同一累计调用/Token 预算、各 provider 速率额度和该请求的上下文窗口。router JSON 修复也再次计费；在 router/recall 前预留最终 reply 及最多 4096 字节视觉描述的空间，不因失败重置预算。
-- 纯 pre-dispatch 能力/上下文/计价/额度拒绝不占用图片调用槽；只对明确未 dispatch 的图片请求允许去掉图片降级，不重发已经提交的模型请求。
-- 使用公共 Cordis `global:true, prepend:true` 观察 adapter 注册和跨 fiber 的 provider 配置更新，在 prepared call、计价、配额、授权等待后重查代次与来源；没有观察器时不发送图片。不为不报告内部变化的任意第三方适配器提供通用代次证明。
+- 每次 router/reply 调用都检查实际路由的图片能力及上下文窗口，优先使用适配器提供的请求图像投影尺寸；不可用时以规范化附件的原尺寸估算，不读取供应商计价接口。
+- 每图输入估算为 `max(8192, 128 + 256 × ceil(width/512) × ceil(height/512)) + estimateTextTokens(JSON.stringify(ImageBlock))`。最后一项是 UTF-8 字节加固定开销；这不是供应商精确 Token 数、账单或实际用量上界。
+- 插件累计调用次数并按各 provider 的请求次数限流，不按图像或文本 Token 设定本地配额。router JSON 修复仍占一次调用；在线流程仍为最终 reply 保留调用次数和时间。每次派发前检查输入估算和 `maxOutputTokens` 是否适合该模型的上下文窗口。
+- 明确未派发的图片请求可在能力或容量不足时降级为文本，不重发已经提交的模型请求。
+- 使用公共 Cordis `global:true, prepend:true` 观察 adapter 注册和跨 fiber 的 provider 配置更新，在 prepared call、容量核验、配额和授权等待后重查代次与来源；没有观察器时不发送图片。不为不报告内部变化的任意第三方适配器提供通用代次证明。
 - 附件服务使用公共 `ctx.inject(['attachments'])` 绑定一次激活的生命周期凭证，结合所属 fiber 状态、严格可用性和同隔离域的服务变更通知校验；**不比较 `ctx.get()` 返回的代理对象身份**。来源/撤权检查仍优先执行。图片准备各异步边界、模型派发前及结果返回后都检查凭证；卸载、替换或停用会永久撤销旧凭证，旧异步结果不可复活。恢复图片能力需由 Host 重建运行会话，现有会话不会擅自借用新服务；插件不关闭借用的附件后端。
 
 ## 启用与诊断 / Enablement
 
 1. 构建/更新 bundle 并按 Host 正常机制重载。源码构建不等于运行实例已重载，也不保证当前 GUI 自动更新；本次不修改当前 profile 配置或重启现有服务。
 2. Host 须挂载兼容 `@deepseek-ai/dsh-attachment@0.2.1-rc.3` 的附件后端。关闭识图不要求该服务；启用但缺少服务会阻止运行。插件不自动安装/启用附件后端。插件侧真实解码依赖固定 `sharp@0.35.5`。
-3. `models.reply` 必须明确支持 image 输入及可观察的上下文。开启 `classifyWithRouter` 时，`models.router` 也必须支持图片，不能只配置文本路由。缺少专用计价可回退；未知/不支持的图片能力仍然拒绝。
+3. `models.reply` 必须明确支持 image 输入及可观察的上下文。开启 `classifyWithRouter` 时，`models.router` 也必须支持图片，不能只配置文本路由。无需专用计价；未知/不支持的图片能力仍然拒绝。
 4. 图片分类启用且 router 没有显式输出/超时限制时，新快照采用 **1024 输出 Token / 20 秒**，用于有界 JSON 描述；原文本 router 默认仍为 256 / 10 秒。显式配置的较小限额不会自动放宽，可能导致分类降级。
 5. 在 Web 的 Vision / 当前消息图片理解分组填写实际精确域名、确认外发边界、启用识图；要使用新分流，再明确开启 **Router 图片分类**（`classifyWithRouter=true`）。QQ 身份、允许列表、模型调用和真实发送仍需独立正确配置与授权。
 6. 重载后用新的无敏感图片消息联调。旧任务按旧快照运行/不重放，不会因改配置而重新读取旧图片。
 
-固定错误码用于区分 `image-input-unavailable`（候选丢失/不可恢复）、`image-capability-unavailable`（对应槽位不支持图片或代次不可观察）、`image-pricing-invalid`（专用计价错误）、`vision-attachments-unavailable`（附件生命周期尚不可用）、`vision-attachments-revoked`（原附件服务激活已失效）以及下载/解码限制。已知 Host 错误如 `ATTACHMENT_WRITE_FAILED`、`ATTACHMENT_READ_FAILED` 保留原固定码；未知异常按实际阶段收敛为 `image-preflight-failed`、`image-preparation-failed`、`image-pricing-failed`、`image-download-failed`、`image-decode-failed` 或 `attachment-unavailable`，不再统一隐藏为 processing-unavailable。只允许明确枚举的安全错误码；不记录异常正文、cause、图片地址或凭据。分类不支持记录在 router 阶段；分类失败不会假装得出图片描述。未读取的图片逐项提示；若只有 router 读取成功而 reply 未收到原图，会明确说明只能参考 router 观察。带 `imageStatus=unavailable` 的图片不得猜测内容。
+固定错误码用于区分 `image-input-unavailable`（候选丢失/不可恢复）、`image-capability-unavailable`（对应槽位不支持图片或代次不可观察）、`image-input-invalid`（图像参考无效）、`image-capability-changed`（路由代次变化）、`vision-attachments-unavailable`（附件生命周期尚不可用）、`vision-attachments-revoked`（原附件服务激活已失效）以及下载/解码限制。已知 Host 错误如 `ATTACHMENT_WRITE_FAILED`、`ATTACHMENT_READ_FAILED` 保留原固定码；未知异常按实际阶段收敛为 `image-preflight-failed`、`image-preparation-failed`、`image-download-failed`、`image-decode-failed` 或 `attachment-unavailable`，不再统一隐藏为 processing-unavailable。只允许明确枚举的安全错误码；不记录异常正文、cause、图片地址或凭据。分类不支持记录在 router 阶段；分类失败不会假装得出图片描述。未读取的图片逐项提示；若只有 router 读取成功而 reply 未收到原图，会明确说明只能参考 router 观察。带 `imageStatus=unavailable` 的图片不得猜测内容。
 
 下载失败流保守占用其最坏字节预留；原始下载和最终附件分别受累计字节限制。跨 Session 最多保留两项在途本地解码和两项未结算 Host 保存。不可取消的 Host 保存可能晚到并留下不可达附件，但迟到结果不用于回复。图片回复只为送达进入临时 outbox，确认/失败/迟到确认/冷启动时清理正文，不生成 experience；这不是物理擦除承诺。
 

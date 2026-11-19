@@ -10,7 +10,7 @@ import { bankKeyFor } from '../runtime/ingress.js';
 import { memoryVersionKey } from '../storage/model.js';
 import type { ControlState, MemoryVersion, MessageRecord, Provenance, ReplyRecord } from '../storage/model.js';
 import { ControlRepository } from '../storage/repository.js';
-import type { ContentGuard } from '../storage/repository.js';
+import type { ChatReadGuard, ContentGuard } from '../storage/repository.js';
 import { authorizeSources, MAX_MEMBERSHIP_PROOF_MS, memoryUsable, unionClosure } from './scope.js';
 import type { AuthorizedScope, DependencyVersion, MembershipProof, MemoryMetadata, SourceRecord, SourceRef } from './scope.js';
 
@@ -498,6 +498,21 @@ export class LivePolicy {
     } catch { return false; }
   }
 
+  /** Row history is authorized in the current target's scope, never by an expired historical task. */
+  async routerChatGuard(reply: ReplyRecord): Promise<ChatReadGuard> {
+    const scope = await this.scope(this.capture(reply.messageKey, reply));
+    const capture = this.getCapture(scope);
+    return this.chatReadGuard(scope, capture);
+  }
+
+  private chatReadGuard(scope: AuthorizedScope, capture: Capture): ChatReadGuard {
+    return { botId: scope.botId, personalityId: scope.personalityId, conversationType: scope.conversationType,
+      conversationId: scope.conversationId, fence: this.repository.fence, validateLive: provenance => {
+        try { this.assertClosure(provenance, scope, this.check(capture), capture); return true; }
+        catch { return false; }
+      } };
+  }
+
   /** Whole authorized records only, no truncation, no retain waits. Current input stays separate. */
   recentWindow(messageKey: string, scope: AuthorizedScope): readonly RecentWindowEntry[] {
     if (scope.allowedSources.length === 0) return [];
@@ -528,13 +543,15 @@ export class LivePolicy {
     }
     history.sort((a, b) => b.sequence - a.sequence || b.offset - a.offset);
     const result: RecentWindowEntry[] = [];
+    const guard = this.chatReadGuard(scope, capture);
     let bytes = 0;
     for (const item of history) {
       if (result.length >= maxCount) break;
       try { this.assertClosure(item.provenance, scope, state, capture); }
       catch { continue; }
       // Body access happens only after source ACL, tombstones and inherited dependencies pass.
-      const text = item.segmentId === undefined ? item.message.text : state.segments[item.segmentId]?.text;
+      const text = this.repository.readRetainedChatBody(guard,
+        item.segmentId === undefined ? `inbound:${item.message.key}` : `outbound:${item.segmentId}`);
       if (text === undefined) continue;
       const size = Buffer.byteLength(text, 'utf8');
       if (bytes + size > maxBytes) continue;

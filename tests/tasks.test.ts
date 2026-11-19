@@ -45,7 +45,7 @@ test('automatic retry count means initial plus configured retries, keeps route/c
   const first = await f.queue.claimNext();
   assert.ok(first);
   const route = f.repository.read().tasks[first.taskId]!.routeFingerprint;
-  await f.queue.reserveCall(first, 100);
+  await f.queue.reserveCall(first);
   await f.queue.checkpoint(first, 'raw_active', { memoryIds: ['raw-checkpoint'] });
   await f.queue.fail(first, 'provider-error');
   assert.equal(f.repository.read().tasks[first.taskId]!.state, 'retry');
@@ -54,30 +54,39 @@ test('automatic retry count means initial plus configured retries, keeps route/c
   const second = await f.queue.claimNext();
   assert.ok(second);
   assert.equal(f.repository.read().tasks[second.taskId]!.attemptCalls, 0);
-  await f.queue.reserveCall(second, 200);
+  await f.queue.reserveCall(second);
   await f.queue.fail(second, 'provider-error');
   const task = f.repository.read().tasks[second.taskId]!;
   assert.equal(task.state, 'dead-letter');
   assert.equal(task.retryCount, 1);
   assert.equal(task.attemptCount, 2);
   assert.equal(task.calls, 2);
-  assert.equal(task.reservedTokens, 300);
+  assert.equal(task.reservedTokens, 0);
   assert.equal(task.routeFingerprint, route);
   assert.deepEqual(task.checkpoint, { memoryIds: ['raw-checkpoint'] });
 });
 
-test('format repair reservations obey same-attempt call and cumulative task token budgets', async () => {
+test('format repair reservations obey the lifetime call cap after retries and deferrals', async () => {
   const f = await fixture({ budgets: { retainMaxLlmCalls: 1, maxRetainTaskTokens: 2048 } });
   const first = await f.queue.claimNext();
   assert.ok(first);
-  await f.queue.reserveCall(first, 1500);
-  await assert.rejects(f.queue.reserveCall(first, 1), /retain-attempt-call-budget/);
+  await f.repository.transact(f.queue.guard(first), draft => { draft.tasks[first.taskId]!.reservedTokens = 1_000_000; });
+  await f.queue.reserveCall(first);
+  await assert.rejects(f.queue.reserveCall(first), /retain-task-call-budget/);
   await f.queue.fail(first, 'invalid-json');
   f.clock.advance(1000);
   const second = await f.queue.claimNext();
   assert.ok(second);
-  await assert.rejects(f.queue.reserveCall(second, 1000), /retain-task-token-budget/);
-  assert.equal(f.repository.read().tasks[second.taskId]!.reservedTokens, 1500);
+  await assert.rejects(f.queue.reserveCall(second), /retain-task-call-budget/);
+  await f.queue.defer(second, f.clock.now + 1000);
+  f.clock.advance(1000);
+  const third = await f.queue.claimNext();
+  assert.ok(third);
+  await assert.rejects(f.queue.reserveCall(third), /retain-task-call-budget/);
+  const task = f.repository.read().tasks[third.taskId]!;
+  assert.equal(task.calls, 1);
+  assert.equal(task.retryCount, 1);
+  assert.equal(task.reservedTokens, 1_000_000);
 });
 
 test('explicit dead-letter retry keeps historical counters; cancelled forgotten work cannot revive', async () => {
@@ -130,7 +139,7 @@ test('task route/snapshot and accumulated costs cannot be silently reset by meta
   const f = await fixture();
   const lease = await f.queue.claimNext();
   assert.ok(lease);
-  await f.queue.reserveCall(lease, 100);
+  await f.queue.reserveCall(lease);
   await assert.rejects(f.repository.transact({ kind: 'metadata', fence: f.repository.fence }, draft => {
     draft.tasks[lease.taskId]!.routeFingerprint = '0'.repeat(64);
   }), /task-identity-and-route-are-immutable/);

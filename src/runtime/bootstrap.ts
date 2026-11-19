@@ -20,7 +20,7 @@ import { reportError } from './error-log.js';
 import type { ErrorReporter } from './error-log.js';
 import { createResponseReporter } from './response-log.js';
 import type { ConfigurationReader, CurrentConfiguration } from './configuration.js';
-import { RuntimeError } from './configuration.js';
+import { RuntimeError, sourceStillAllowed } from './configuration.js';
 import { RuntimeSession } from './session.js';
 import type { ProviderQuota } from './quota.js';
 import { ConfigurationObservations } from './observations.js';
@@ -149,7 +149,10 @@ export async function openOwnedRuntime(ctx: Context, readConfiguration: Configur
     const backendId = `onebot_personality_${randomUUID().replaceAll('-', '_')}`;
     unregister = ctx.storage.backend.register(backendId, backend);
     facility = new DomainFacility(ctx, { backend: backendId, routes: { [CONTROL_DOMAIN]: backendId, [LEDGER_DOMAIN]: backendId } });
-    domains = await openDomains(facility, owner, live); check();
+    domains = await openDomains(facility, owner, live, {
+      backend, chatMessagesPerSource: config.persistence.chatMessagesPerSource,
+      sourceAllowed: source => { check(); return sourceStillAllowed(source, config); },
+    }); check();
     await observations.flush(domains.repository, owner.canonicalPath); check();
 
 

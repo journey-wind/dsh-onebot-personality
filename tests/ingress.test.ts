@@ -4,7 +4,7 @@ import { runtimeFixture } from './helpers/runtime.js';
 
 const text = (value: string) => [{ type: 'text', data: { text: value } }];
 
-test('untriggered allowed group durably queues retain but creates no online job', async () => {
+test('ordinary allowed group durably queues both retain and reply without a name, alias or at', async () => {
   const f = await runtimeFixture();
   const result = await f.admit();
   assert.equal(result.status, 'accepted');
@@ -12,21 +12,34 @@ test('untriggered allowed group durably queues retain but creates no online job'
   assert.equal(Object.keys(state.messages).length, 1);
   assert.equal(Object.keys(state.snapshots).length, 1);
   assert.equal(Object.keys(state.tasks).length, 1);
-  assert.equal(Object.keys(state.replies).length, 0);
+  assert.equal(Object.keys(state.replies).length, 1);
+  assert.ok(result.status === 'accepted' && result.replyId);
+  assert.equal(state.replies[result.replyId]!.messageKey, result.messageKey);
   assert.equal(Object.values(state.tasks)[0]!.stage, 'ingress_committed');
   // resolveRoutes only resolves host metadata; it is not an online chat-model call.
   assert.equal(f.routeCalls, 1);
 });
 
-test('private allowlist, current-persona text mention and exact verified bot at create reply jobs', async () => {
+test('all allowed message content creates reply jobs, including image-only and other at targets', async () => {
   const f = await runtimeFixture();
   await f.admit({ message: text('小忆 你好') });
   await f.admit({ message_id: '2', message: [{ type: 'at', data: { qq: '100' } }] });
   await f.admit({ message_id: '3', message_type: 'private', message: text('hello') });
   assert.equal(Object.keys(f.repository.read().replies).length, 3);
   await f.admit({ message_id: '4', message: [{ type: 'at', data: { qq: 'all' } }] });
-  await f.admit({ message_id: '5', message: [{ type: 'image', data: { file: '小忆.png' } }] });
-  assert.equal(Object.keys(f.repository.read().replies).length, 3);
+  await f.admit({ message_id: '5', message: [{ type: 'image', data: { file: 'photo.png' } }] });
+  await f.admit({ message_id: '6', message: [{ type: 'at', data: { qq: '999' } }] });
+  await f.admit({ message_id: '7', message: text('忆酱') });
+  await f.admit({ message_id: '8', message: [{ type: 'reply', data: { id: '10' } }] });
+  assert.equal(Object.keys(f.repository.read().replies).length, 8);
+});
+
+test('disabled plugin ignores ordinary messages without creating work', async () => {
+  const f = await runtimeFixture({ onebot: { enabled: false, expectedSelfId: '100' } });
+  assert.deepEqual(await f.admit(), { status: 'ignored', code: 'disabled' });
+  assert.equal(f.routeCalls, 0);
+  assert.equal(Object.keys(f.repository.read().messages).length, 0);
+  assert.equal(Object.keys(f.repository.read().replies).length, 0);
 });
 
 test('outside allowlists and unverified identities are ignored before snapshots, routes or body writes', async () => {
@@ -42,16 +55,16 @@ test('outside allowlists and unverified identities are ignored before snapshots,
 
 test('duplicate messages do not pay routes twice or create a second reply; conflicts preserve original and audit hashes only', async () => {
   const f = await runtimeFixture();
-  const first = await f.admit({ message: text('小忆 你好') });
+  const first = await f.admit();
   assert.equal(first.status, 'accepted');
-  const duplicate = await f.admit({ message: text('小忆 你好') });
+  const duplicate = await f.admit();
   assert.equal(duplicate.status, 'duplicate');
   assert.equal(f.routeCalls, 1);
   await assert.rejects(f.admit({ message: text('CONFLICT_SECRET') }), /idempotency-conflict/);
   const state = f.repository.read();
   assert.equal(Object.keys(state.tasks).length, 1);
   assert.equal(Object.keys(state.replies).length, 1);
-  assert.equal(Object.values(state.messages)[0]!.text, '小忆 你好');
+  assert.equal(Object.values(state.messages)[0]!.text, 'ordinary message');
   assert.equal(Object.values(state.ingressConflicts)[0]!.count, 1);
   assert.equal(JSON.stringify(state).includes('CONFLICT_SECRET'), false);
 });

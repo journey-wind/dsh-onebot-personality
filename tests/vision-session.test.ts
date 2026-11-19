@@ -25,7 +25,8 @@ const attachments: VisionAttachments = {
   readImageRequest: async () => { throw new Error('real Host projection must not be called'); },
 };
 async function fixture(t: TestContext, race = false) {
-  const f = await runtimeFixture({ vision: { enabled: true, confirmImageDisclosure: true, allowedHosts: ['images.example.test'] } });
+  const f = await runtimeFixture({ budgets: { newMessageWaitMs: 0 },
+    vision: { enabled: true, confirmImageDisclosure: true, allowedHosts: ['images.example.test'] } });
   const gate = deferred(); const firstDisk = deferred(); let disks = 0;
   let transportOptions!: OneBotClientOptions; let stopped = false; const timers = new Set<() => void>();
   const identity = { selfId: '100', connectionEpoch: 'epoch-1' }; let sequence = 0; const calls: string[] = []; const readImages: string[] = [];
@@ -40,7 +41,7 @@ async function fixture(t: TestContext, race = false) {
       retryPolicy: { mode: 'normal', maxRetries: 0, retryableCodes: [], initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 },
       stream: async function* (): AsyncIterable<StreamChunk> {
         calls.push(config.model);
-        const text = config.model === 'router' ? '{"mode":"chat"}' : config.model === 'retain' ? '{"facts":[]}' : 'delivery-only-image-reply';
+        const text = config.model === 'router' ? '{"items":[{"id":"m1","mode":"chat","topic":"image"}]}' : config.model === 'retain' ? '{"facts":[]}' : 'delivery-only-image-reply';
         yield { type: 'text-delta', index: 0, text }; yield { type: 'block-end', index: 0, block: { type: 'text', text } };
         yield { type: 'finish', reason: { kind: 'stop' } };
       },
@@ -73,11 +74,11 @@ async function fixture(t: TestContext, race = false) {
   return { f, session, event, tick, calls, readImages, sent, gate, firstDisk, timers };
 }
 
-test('Session never reads images for disallowed or untriggered groups; stop clears transient candidates', async t => {
+test('Session ignores disallowed groups and accepts ordinary image messages; stop clears transient candidates', async t => {
   const s = await fixture(t);
-  await s.event('disallowed', '小忆 看图', '999'); await s.event('ordinary', '只是一个表情包');
+  await s.event('disallowed', '小忆 看图', '999');
   assert.equal(s.session.getStatus().vision.entries, 0); assert.equal(s.readImages.length, 0);
-  await s.event('triggered'); assert.equal(s.session.getStatus().vision.entries, 1);
+  await s.event('ordinary', '只是一个表情包'); assert.equal(s.session.getStatus().vision.entries, 1);
   assert.equal(JSON.stringify(s.f.repository.read()).includes('SECRET_LOCATOR'), false);
   await s.session.stop(); assert.equal(s.session.getStatus().vision.entries, 0); assert.equal(s.readImages.length, 0);
 });

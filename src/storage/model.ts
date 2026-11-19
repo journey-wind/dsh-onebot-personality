@@ -43,11 +43,29 @@ const personalitySchema = z.unknown().transform((value, ctx): Personality => {
     return z.NEVER;
   }
 });
+const legacyBudgetTokens = {
+  onlineTokensPerMinute: count.min(256).max(10_000_000),
+  retainTokensPerMinute: count.min(256).max(10_000_000),
+  maxRetainTaskTokens: count.min(2048).max(1_000_000),
+};
+
+function persistedBudgets(value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+  const budgets = { ...value } as Record<string, unknown>;
+  // V1 persisted default-complete token caps. Recognize only those obsolete fields; remaining
+  // names and shape still go through the strict active configuration parser.
+  for (const [field, schema] of Object.entries(legacyBudgetTokens)) if (Object.hasOwn(budgets, field)) {
+    schema.parse(budgets[field]);
+    delete budgets[field];
+  }
+  return budgets;
+}
+
 export const snapshotSchema = z.object({
   id: key, personality: personalitySchema,
   routes: z.object({ router: routeSchema, recall: routeSchema, reflect: routeSchema, retain: routeSchema, reply: routeSchema }).strict(),
   budgets: z.unknown().transform((value, ctx) => {
-    try { return parseConfig({ budgets: value }).budgets; }
+    try { return parseConfig({ budgets: persistedBudgets(value) }).budgets; }
     catch { ctx.addIssue({ code: 'custom', message: 'invalid persisted budgets' }); return z.NEVER; }
   }),
   memory: z.unknown().transform((value, ctx) => {
@@ -223,6 +241,10 @@ export const segmentSchema = z.object({
   state: z.enum(['prepared', 'sending', 'succeeded', 'failed', 'unknown', 'cancelled']),
   echo: key.optional(), connectionEpoch: key.optional(), qqMessageId: key.optional(),
   errorCode: key.optional(), experienceTaskId: key.optional(),
+  /** Trusted first local confirmation time, not synthesized for legacy success. */
+  confirmedAt: timestamp.optional(),
+  /** An uncertain attempted send is never retried; its text may await a live late confirmation. */
+  awaitingConfirmationUntil: timestamp.optional(),
 }).strict();
 export type SegmentRecord = z.infer<typeof segmentSchema>;
 
@@ -280,6 +302,8 @@ export const controlSchema = z.object({
   authEpoch: count, bindingRevision: count, configRevision: z.string(),
   ledgerSequence: count, ledgerHeadHash: hash,
   nextMessageSequence: positive,
+  /** Repository-owned IDs/order survive history capacity eviction and tombstoning. */
+  chatTimeline: z.object({ highWater: count, messages: z.record(key, positive), segments: z.record(key, positive) }).strict().optional(),
   sources: z.record(key, sourceSchema),
   ingressConflicts: z.record(key, z.object({
     count: positive, firstSeenAt: timestamp, lastSeenAt: timestamp, bodyHashes: z.array(hash).min(1).max(8),
@@ -298,7 +322,7 @@ export const controlSchema = z.object({
     bases: z.record(key, key),
     documents: z.record(key, z.object({
       baseKey: key, marker: key, docId: key.optional(), mergeable: z.boolean().optional(),
-      mode: z.enum(['chat', 'recall', 'reflect']).optional(),
+      mode: z.enum(['chat', 'recall', 'reflect']).optional(), provenance: provenanceSchema.optional(),
     }).strict()),
   }).strict().optional(),
 }).strict();

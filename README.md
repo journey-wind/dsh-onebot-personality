@@ -9,7 +9,7 @@
 - router、recall、reflect、retain、reply五槽独立配置；人格覆盖、完整继承、不可变原任务快照及累计预算。
 - Web 插件行配置页：分组编辑连接、人格、绑定、五阶段模型、图片理解、预算与安全；显式保存、revision 冲突保护、只写 secret token。详见[Web 配置页](docs/web-configuration.md)。
 - 默认关闭的[当前消息识图](docs/current-message-vision.md)：精确 HTTPS 图片域名允许列表、有界下载与真实像素验证、Host 原生图片附件；缺少专用计价时有明确预算估算。独立开启 router 分类后，表情包直接 reply，事实图片描述驱动 recall/reflect 检索整理再 reply；不猜测 SnowLuma 本地缓存路径，不将图片或图片回复经验写入长期记忆。Host 附件和供应商可能保留图片，须另行确认。
-- Native Schemastery配置与secret token；正向OneBot v11 Bearer/身份核验、允许列表、会话串行和字面text发送。
+- Native Schemastery配置与secret token；正向OneBot v11 Bearer/身份核验、允许列表、会话串行和字面text发送。允许范围内的任意正常入站消息均可触发回复，不要求名称、别名或 @ 匹配。
 - 独立SQLite控制库/删除日志、跨进程owner、任务lease/checkpoint/重试；unknown不盲目重发，只有确认成功的普通文本回复分段进入experience；图片回复排除。
 - [事实专用长期记忆](docs/pipelines.md)：原子事实/情绪提取、完整证据、时效标记与固定系统时间补全；同群ID或私聊ID范围内归并，原始消息和回复仅为证据，无事实零知识写入。实体/时间索引独立提取，四个固定模板共享事实并以dirty/CAS刷新。
 - proactive-off owned knowledge bank、canonical/hash精确对账、版本激活与物理遗忘；独立向量修复追踪真实在途操作。

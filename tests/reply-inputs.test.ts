@@ -18,7 +18,7 @@ async function fixture(dsh = false, vision = false) {
       allowedHosts: ['images.example.com'] } } : {}),
   });
   const admit = async (id: string, value: string, image = false) => {
-    const result = await f.admit({ message_id: id, message: [...text(value), ...(image ? [{ type: 'image', data: { url: 'https://images.example.com/a.png' } }] : [])] });
+    const result = await f.admit({ message_type: 'private', message_id: id, message: [...text(value), ...(image ? [{ type: 'image', data: { url: 'https://images.example.com/a.png' } }] : [])] });
     assert.equal(result.status, 'accepted');
     if (result.status !== 'accepted' || !result.replyId) throw new Error('missing reply');
     return result;
@@ -35,7 +35,6 @@ async function fixture(dsh = false, vision = false) {
   const replyImages: (readonly ImageBlock[])[] = [];
   const preparedKeys: string[] = [];
   const nativeByKey = new Map<string, ImageBlock>();
-  const priceCalls: { stage: string; images: readonly ImageBlock[] }[] = [];
   const replyInputs: unknown[] = [];
   const sends: string[] = [];
   const cache = new Map<string, { messageKey: string; topic: string; mergeable: boolean; mode: 'chat' }>();
@@ -49,9 +48,8 @@ async function fixture(dsh = false, vision = false) {
     },
     cleanup: async () => {},
   };
-  const caller: Pick<StageCaller, 'structured' | 'text' | 'supportsImages' | 'priceImages'> = {
+  const caller: Pick<StageCaller, 'structured' | 'text' | 'supportsImages'> = {
     supportsImages: async (_stage, _snapshot, signal) => { signal.throwIfAborted(); return vision; },
-    priceImages: (stage, _snapshot, images) => { priceCalls.push({ stage, images }); return images.length; },
     structured: async <T>(stage: Stage, _system: string, data: unknown, parse: SchemaParser<T>, context: CallContext) => {
       assert.equal(stage, 'router'); await context.authorize();
       routerInputs.push(data); routerImages.push([...(context.images ?? [])]);
@@ -113,7 +111,7 @@ async function fixture(dsh = false, vision = false) {
     } } : {}),
   });
   return { f, a, b, c, admit, pipeline, routerInputs, replyInputs, sends, cache,
-    routerImages, replyImages, preparedKeys, nativeByKey, priceCalls,
+    routerImages, replyImages, preparedKeys, nativeByKey,
     setWait(fn: () => Promise<void>) { wait = fn; } };
 }
 
@@ -168,7 +166,6 @@ test('per-message native image routing is isolated and overflow reuses cached an
     [s.nativeByKey.get(firstImage.messageKey)], [s.nativeByKey.get(secondImage.messageKey)],
   ]);
   assert.deepEqual(s.replyImages, [[s.nativeByKey.get(firstImage.messageKey)]], 'overflow image is not attached to this reply');
-  assert.equal(s.priceCalls.filter(call => call.stage === 'router').length, 2);
   assert.equal(s.sends.length, 1);
 
   // The older unrelated topic retains its normal turn before the overflow message.

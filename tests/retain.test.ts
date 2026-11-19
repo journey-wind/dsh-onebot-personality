@@ -87,12 +87,12 @@ async function fixture(handler?: Handler, budgets: Record<string, unknown> = {},
   const service = new InMemoryKnowledge(); const adapter = new KnowledgeAdapter(service); const timers = new ManualDeadlines();
   const banks = new BankCoordinator(runtime.repository, adapter, { now: () => runtime.now, schedule: timers.schedule });
   const model = mockModel(); if (handler) model.setHandler(handler);
-  const dirty: string[][] = []; const reservations: number[] = [];
+  const dirty: string[][] = []; const reservations: string[] = [];
   const worker = (overrides: Partial<RetainWorkerOptions> = {}) => new RetainWorker(runtime.repository, queue, banks, model.caller, {
     signal: runtime.abort.signal, now: () => runtime.now,
     derived: { markDirty: async (activeLease, ids) => {
       runtime.repository.assertContentAllowed(queue.guard(activeLease)); dirty.push([...ids]);
-    } }, beforeCall: async (_activeLease, tokens) => { reservations.push(tokens); }, ...overrides,
+    } }, beforeCall: async activeLease => { reservations.push(activeLease.taskId); }, ...overrides,
   });
   return { runtime, queue, lease, task, service, adapter, timers, banks, model, dirty, reservations, worker };
 }
@@ -140,7 +140,7 @@ test('only atomic facts enter knowledge; extraction evidence is full null-ID tex
   assert.match(memory.text!, /支持：我喜欢茶/); assert.equal(memory.text!.startsWith('{'), false);
   assert.equal(Object.values(state.memories).some(m => m.kind === 'raw' || m.kind === 'experience'), false);
   assert.deepEqual(f.dirty, [task.checkpoint.memoryIds]);
-  assert.equal(task.reservedTokens, f.reservations.reduce((a, b) => a + b, 0));
+  assert.equal(task.calls, f.reservations.length);
   assert.equal(Object.keys(state.replies).length, 0);
 });
 
@@ -394,25 +394,19 @@ test('opposite states at different explicit dates remain separate historical fac
 });
 
 test('unknown event time freezes system fallback before extraction and cross-day retry does not move relative dates', async () => {
-  const text = '今天我喜欢茶'; let failed = false;
+  const text = '今天我喜欢茶';
   const f = await fixture((input, index) => {
-    if (index === 0) return 'not JSON';
+    if (index < 2) return 'not JSON';
     return input.facts ? indexes(input, '今天') : [fact({ support: [{ evidenceId: null, quote: text }] })];
-  }, { retainMaxLlmCalls: 1 }, { time: 0, message: [{ type: 'text', data: { text } }] });
-  await assert.rejects(f.worker().run(f.lease), /call-budget/);
+  }, {}, { time: 0, message: [{ type: 'text', data: { text } }] });
+  await assert.rejects(f.worker().run(f.lease), /invalid-structured-output/);
   const saved = structuredClone(f.runtime.repository.read().tasks[f.lease.taskId]!.checkpoint.evidence!);
   assert.equal(saved[0]!.timeSource, 'system'); assert.equal(saved[0]!.observedAt, f.runtime.now);
   await f.queue.fail(f.lease, 'format-failed'); f.runtime.advance(86_400_000);
-  // One call per attempt: retries advance extraction, initial index, and publication index checkpoints in turn.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const lease = await f.queue.claimNext(); assert.ok(lease);
-    try { await f.worker().run(lease); failed = false; break; }
-    catch (error) { assert.match(String(error), /call-budget/); failed = true; await f.queue.fail(lease, 'budget');
-      f.runtime.advance(f.runtime.repository.read().tasks[lease.taskId]!.nextRunAt - f.runtime.now); }
-  }
-  assert.equal(failed, false);
+  const lease = await f.queue.claimNext(); assert.ok(lease);
+  await f.worker().run(lease);
   assert.deepEqual(f.runtime.repository.read().tasks[f.lease.taskId]!.checkpoint.evidence, saved);
-  assert.equal(f.model.inputs[1]!.evidence[0]!.observedAt, saved[0]!.observedAt);
+  assert.equal(f.model.inputs[2]!.evidence[0]!.observedAt, saved[0]!.observedAt);
   const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(saved[0]!.observedAt);
   assert.equal(active(f)[0]!.fact!.eventTime.start, Date.parse(`${day}T00:00:00+08:00`));
 });
@@ -587,26 +581,29 @@ test('original route snapshot survives config changes; corrupt fingerprint dispa
   assert.equal(other.model.calls.length, 0); assert.deepEqual(other.service.calls, []);
 });
 
-test('repair shares attempt budget while persistent calls/tokens accumulate across retries', async () => {
+test('format repair and ordinary retries share the original task call budget', async () => {
   const f = await fixture((_input, index) => index === 0 ? 'not JSON' : [], { retainMaxLlmCalls: 1 });
   await assert.rejects(f.worker().run(f.lease), /call-budget/); assert.equal(f.model.calls.length, 1);
-  const reserved = f.runtime.repository.read().tasks[f.lease.taskId]!.reservedTokens;
-  await f.worker().run(await retry(f, 'format-failed'));
+  await assert.rejects(f.worker().run(await retry(f, 'format-failed')), /call-budget/);
   const task = f.runtime.repository.read().tasks[f.lease.taskId]!;
-  assert.equal(task.calls, 2); assert.equal(task.attemptCalls, 1); assert.ok(task.reservedTokens > reserved);
-  assert.equal(f.model.calls.every(call => call.provider === 'provider-retain'), true); assert.deepEqual(f.service.calls, []);
+  assert.equal(task.calls, 1); assert.equal(task.attemptCalls, 0);
+  assert.equal(f.model.calls.length, 1); assert.deepEqual(f.service.calls, []);
 });
 
-test('token ceiling and beforeCall quota rejection dispatch nothing, preserving reservation history', async () => {
-  const limited = await fixture(undefined, { maxRetainTaskTokens: 2048 });
-  await assert.rejects(limited.worker().run(limited.lease), /token-budget/);
-  assert.equal(limited.model.calls.length, 0); assert.deepEqual(limited.service.calls, []);
+test('legacy retain token limits/counters do not gate dispatch; pre-dispatch failures retain call history', async () => {
+  const legacy = await fixture(() => [], { maxRetainTaskTokens: 2048 });
+  await legacy.runtime.repository.transact(legacy.queue.guard(legacy.lease), draft => {
+    draft.tasks[legacy.lease.taskId]!.reservedTokens = 1_000_000;
+  });
+  await legacy.worker().run(legacy.lease);
+  assert.equal(legacy.model.calls.length, 1);
+  assert.equal(legacy.runtime.repository.read().tasks[legacy.lease.taskId]!.reservedTokens, 1_000_000);
   const f = await fixture();
   await assert.rejects(f.worker({ beforeCall: async lease => {
     assert.equal(f.runtime.repository.read().tasks[lease.taskId]!.calls, 1); throw new Error('SECRET_QUOTA_DETAIL');
   } }).run(f.lease), error => { assert.equal(String(error).includes('SECRET'), false); return true; });
   assert.equal(f.model.calls.length, 0); assert.equal(f.runtime.repository.read().tasks[f.lease.taskId]!.calls, 1);
-  assert.ok(f.runtime.repository.read().tasks[f.lease.taskId]!.reservedTokens > 0); assert.deepEqual(f.service.calls, []);
+  assert.deepEqual(f.service.calls, []);
 });
 
 async function experienceFixture(state: 'succeeded' | 'unknown' | 'failed' = 'succeeded', empty = false) {

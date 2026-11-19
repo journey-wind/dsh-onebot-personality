@@ -1,13 +1,13 @@
-export type ImageFailurePhase = 'preflight' | 'preparation' | 'pricing' | 'download' | 'decode' | 'attachment-save';
+export type ImageFailurePhase = 'preflight' | 'preparation' | 'download' | 'decode' | 'attachment-save';
 
 // Exact public/local fixed codes only. Never admit a prefix, message, URL or cause.
 // Keep this diagnostic allowlist independent of error classes and their dependency graphs.
 const fixedCodes: ReadonlySet<string> = new Set([
   // StageError codes from llm/calls, plus image/quota admission failures.
-  'image-capability-unavailable', 'image-pricing-invalid', 'image-pricing-changed',
+  'image-capability-unavailable', 'image-input-invalid', 'image-capability-changed',
   'snapshot-route-mismatch', 'input-budget-or-context-unobservable', 'authorization-invalid',
-  'cancelled', 'deadline', 'call-budget', 'token-budget', 'dispatch-deferred',
-  'quota-request-exceeds-window', 'image-token-budget', 'non-json-input',
+  'cancelled', 'deadline', 'call-budget', 'dispatch-deferred',
+  'quota-request-exceeds-window', 'non-json-input',
   'images-require-router-or-reply', 'provider-or-authorization-error', 'data-after-finish',
   'unexpected-tool-call', 'inconsistent-text-block', 'output-byte-budget', 'incomplete-output',
   'missing-finish-or-empty-output', 'invalid-structured-output',
@@ -32,14 +32,13 @@ const fixedCodes: ReadonlySet<string> = new Set([
 
   // Attachment lifecycle and this helper's fixed fallbacks.
   'vision-attachments-unavailable', 'vision-attachments-revoked',
-  'image-preflight-failed', 'image-preparation-failed', 'image-pricing-failed',
+  'image-preflight-failed', 'image-preparation-failed',
   'image-download-failed', 'image-decode-failed', 'attachment-unavailable',
 ]);
 
 const fallbackCodes: Readonly<Record<ImageFailurePhase, string>> = {
   preflight: 'image-preflight-failed',
   preparation: 'image-preparation-failed',
-  pricing: 'image-pricing-failed',
   download: 'image-download-failed',
   decode: 'image-decode-failed',
   'attachment-save': 'attachment-unavailable',

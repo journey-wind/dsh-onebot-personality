@@ -25,8 +25,8 @@ export interface DerivedManagerOptions {
   signal: AbortSignal;
   isLive?: () => boolean;
   now?: () => number;
-  admitCall?: (lease: TaskLease, tokens: number) => Promise<void>;
-  beforeCall?: (lease: TaskLease, tokens: number) => Promise<void>;
+  admitCall?: (lease: TaskLease) => Promise<void>;
+  beforeCall?: (lease: TaskLease) => Promise<void>;
 }
 export const derivedScopeKey = conversationScope;
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;

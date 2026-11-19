@@ -2,6 +2,8 @@ import { Buffer } from 'node:buffer';
 import { z } from 'zod';
 import type { Stage } from '../config.js';
 import { selectReplyInputs } from './reply-inputs.js';
+import { selectGroupReplyInputs } from './group-reply-inputs.js';
+import type { FrozenGroupBatch, GroupReplyInput } from './group-reply-inputs.js';
 import { MessageRouter } from './message-router.js';
 import type { MessageAnalysis } from './message-router.js';
 import type { PendingTopicIndex } from './topic-index.js';
@@ -115,7 +117,7 @@ export interface OnlineOptions {
   /** Local diagnostics only; never persisted in reply records. */
   diagnosticOptions?: DiagnosticOptions;
   now?: () => number;
-  beforeCall?: (snapshot: ConfigSnapshot, stage: Stage, tokens: number) => Promise<void>;
+  beforeCall?: (snapshot: ConfigSnapshot, stage: Stage) => Promise<void>;
   vision?: {
     takeCandidates: (messageKey: string, bodyHash: string) => readonly ImageCandidate[] | undefined;
     processor: Pick<CurrentMessageImages, 'prepare'>;
@@ -136,7 +138,7 @@ export class OnlinePipeline {
     stage: Stage | 'online'; phase: string; signal: AbortSignal; deadlineAt: number; sensitiveTexts: string[];
   }>();
   constructor(private readonly repository: ControlRepository, private readonly policy: LivePolicy,
-    private readonly recall: Pick<RecallEngine, 'retrieve'>, private readonly caller: Pick<StageCaller, 'text' | 'structured'> & Partial<Pick<StageCaller, 'supportsImages' | 'priceImages'>>,
+    private readonly recall: Pick<RecallEngine, 'retrieve'>, private readonly caller: Pick<StageCaller, 'text' | 'structured'> & Partial<Pick<StageCaller, 'supportsImages' | 'assertStructuredInputCapacity'>>,
     private readonly outbox: Pick<Outbox, 'prepare' | 'send'>, private readonly options: OnlineOptions) {
     this.messageRouter = new MessageRouter(caller, options.vision);
   }
@@ -229,17 +231,79 @@ export class OnlinePipeline {
     return result;
   }
 
-  async run(replyId: string): Promise<ReplyRecord> {
+  async run(replyId: string, batch?: FrozenGroupBatch): Promise<ReplyRecord> {
     let operation = this.running.get(replyId);
     if (!operation) {
-      operation = this.execute(replyId); this.running.set(replyId, operation);
+      operation = batch ? this.runGroup(replyId, batch) : this.execute(replyId);
+      this.running.set(replyId, operation);
       const release = () => { if (this.running.get(replyId) === operation) { this.running.delete(replyId); this.liveGuards.delete(replyId); } };
       void operation.then(release, release);
     }
     return operation;
   }
 
-  private async execute(replyId: string): Promise<ReplyRecord> {
+  private newPreparationBudget(snapshot: ConfigSnapshot, deadlineAt: number): CallBudget {
+    return new CallBudget(deadlineAt, snapshot.budgets.onlineMaxLlmCalls);
+  }
+
+  private async runGroup(replyId: string, batch: FrozenGroupBatch): Promise<ReplyRecord> {
+    const initial = this.reply(replyId);
+    if (initial.state !== 'pending' || initial.mergedInto) return initial;
+    const snapshot = materializeSnapshot(this.repository.read().snapshots[initial.snapshotId]);
+    const { signal } = this.options;
+    const terminate = async (ids: readonly string[], error: unknown) => {
+      if (signal.aborted) return;
+      if (error instanceof StorageError && this.repository.getHealth().state !== 'ready') throw error;
+      const reason = code(error);
+      await this.repository.transact({ kind: 'metadata', fence: this.repository.fence }, draft => {
+        for (const id of ids) {
+          const reply = draft.replies[id];
+          if (!reply || reply.state !== 'pending' || reply.mergedInto) continue;
+          reply.state = this.now() >= reply.deadlineAt || fatal(error) ? 'cancelled' : 'failed';
+          reply.cancellationCode = reason;
+          reply.stageErrors = [...(reply.stageErrors ?? []), reason].slice(-100);
+        }
+      });
+    };
+    const groups = await selectGroupReplyInputs({ repository: this.repository, policy: this.policy,
+      router: this.messageRouter, batch, snapshot, signal, now: () => this.now(),
+      newBudget: deadlineAt => this.newPreparationBudget(snapshot, deadlineAt),
+      ...(this.options.beforeCall ? { beforeDispatch: (stage: Stage) => this.options.beforeCall!(snapshot, stage) } : {}),
+      ...(snapshot.replyExecution.backend === 'dsh-session' && this.options.generateDshReply?.waitForIdle
+        ? { waitForIdle: this.options.generateDshReply.waitForIdle } : {}),
+      ...(this.options.topicIndex ? { index: this.options.topicIndex } : {}),
+      ...(this.options.imageLimits ? { imageLimits: this.options.imageLimits } : {}),
+      report: error => this.diagnostic(replyId, error, 'router:topic-selection-failed'), terminate,
+      skip: async (id, provenance) => {
+        const guard = await this.policy.authorizeReply({ ...this.reply(id), provenance }, false);
+        await this.repository.transact({ ...guard, validateLive: () => !signal.aborted && guard.validateLive?.() === true }, draft => {
+          const current = draft.replies[id]!;
+          if (current.state !== 'pending' || current.mergedInto || this.now() >= current.deadlineAt) {
+            throw new StageError('router', 'authorization-invalid');
+          }
+          current.state = 'cancelled'; current.cancellationCode = 'router:unrelated';
+        });
+      },
+    });
+    for (const group of groups) {
+      if (signal.aborted) break;
+      let result: ReplyRecord;
+      try { result = await this.execute(group.leaderId, group); }
+      finally { this.liveGuards.delete(group.leaderId); }
+      if (!result.inputMessageKeys) {
+        await terminate(group.members.slice(1).map(member => member.reply.replyId), new StageError('router', 'authorization-invalid'));
+      }
+    }
+    if (this.options.topicIndex && !signal.aborted) await this.cleanTopics(replyId);
+    return this.reply(replyId);
+  }
+
+  private async cleanTopics(replyId: string): Promise<void> {
+    try { await this.options.topicIndex?.cleanup(); }
+    catch (error) { this.diagnostic(replyId, error, 'online:topic-cleanup-failed'); }
+  }
+
+  private async execute(replyId: string, group?: GroupReplyInput): Promise<ReplyRecord> {
     if (this.active.has(replyId)) return this.reply(replyId);
     const initial = this.reply(replyId);
     if (initial.state !== 'pending' || initial.mergedInto) return initial; // Never replay a claimed or merged job.
@@ -247,44 +311,62 @@ export class OnlinePipeline {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     this.options.signal.addEventListener('abort', cancel, { once: true });
-    if (this.options.signal.aborted) cancel();
-    const timer = setTimeout(() => controller.abort(), Math.max(1, initial.deadlineAt - this.now())); timer.unref();
+    const deadlineAt = group ? Math.min(...group.members.map(member => member.reply.deadlineAt)) : initial.deadlineAt;
+    if (this.options.signal.aborted || this.now() >= deadlineAt) cancel();
+    const timer = setTimeout(cancel, Math.max(1, deadlineAt - this.now())); timer.unref();
     const signal = controller.signal;
     const diagnostic = { stage: 'online' as Stage | 'online', phase: 'admission', signal,
-      deadlineAt: initial.deadlineAt, sensitiveTexts: [] as string[] };
+      deadlineAt, sensitiveTexts: [] as string[] };
     this.diagnostics.set(replyId, diagnostic);
     const step = (phase: string, stage: Stage | 'online' = 'online') => {
-      diagnostic.phase = phase; diagnostic.stage = stage; diagnostic.deadlineAt = initial.deadlineAt;
+      diagnostic.phase = phase; diagnostic.stage = stage; diagnostic.deadlineAt = deadlineAt;
     };
     try {
       signal.throwIfAborted();
       const snapshot = materializeSnapshot(this.repository.read().snapshots[initial.snapshotId]);
-      const initialGuard = await this.policy.authorizeReply(initial, false);
-      const claimed = await this.repository.transact({ ...initialGuard, validateLive: () => !signal.aborted && initialGuard.validateLive?.() === true }, draft => {
-        if (draft.replies[replyId]!.state !== 'pending') return false;
-        draft.replies[replyId]!.state = 'generating'; return true;
+      const initialGuard = await this.policy.authorizeReply(group ? { ...initial, provenance: group.provenance } : initial, false);
+      const memberGuards = group ? await Promise.all(group.members.slice(1).map(member =>
+        this.policy.authorizeReply(this.reply(member.reply.replyId), false))) : [];
+      const claimed = await this.repository.transact({ ...initialGuard, validateLive: () => !signal.aborted
+        && initialGuard.validateLive?.() === true && memberGuards.every(guard => guard.validateLive?.() === true) }, draft => {
+        const main = draft.replies[replyId]!;
+        if (main.state !== 'pending' || main.mergedInto) return false;
+        if (group) {
+          for (const member of group.members.slice(1)) {
+            const follower = draft.replies[member.reply.replyId];
+            if (!follower || follower.state !== 'pending' || follower.mergedInto || this.now() >= follower.deadlineAt) {
+              throw new StageError('router', 'authorization-invalid');
+            }
+            follower.mergedInto = replyId;
+            if (follower.imageInput) main.mergedImageInput = true;
+          }
+          main.provenance = structuredClone(initialGuard.provenance);
+          main.inputMessageKeys = group.members.map(member => member.message.key);
+        }
+        main.state = 'generating'; return true;
       });
       if (!claimed) return this.reply(replyId);
       await this.authorized(replyId, signal);
       this.syncAuthorized(replyId, signal);
-      const preparationBudget = new CallBudget(initial.deadlineAt, snapshot.budgets.onlineMaxLlmCalls,
-        snapshot.budgets.onlineTokensPerMinute * Math.max(1, Math.ceil(snapshot.budgets.onlineDeadlineMs / 60_000)));
+      const preparationBudget = this.newPreparationBudget(snapshot, deadlineAt);
+      if (group) preparationBudget.calls = group.calls;
       const preparationContext: CallContext = {
-        snapshot, budget: preparationBudget, signal, replyId, deadlineAt: initial.deadlineAt,
+        snapshot, budget: preparationBudget, signal, replyId, deadlineAt,
         authorize: () => this.authorized(replyId, signal),
         validateLive: () => { try { this.syncAuthorized(replyId, signal); return true; } catch { return false; } },
-        ...(this.options.beforeCall ? { beforeDispatch: (stage: Stage, tokens: number) => this.options.beforeCall!(snapshot, stage, tokens) } : {}),
+        ...(this.options.beforeCall ? { beforeDispatch: (stage: Stage) => this.options.beforeCall!(snapshot, stage) } : {}),
         ...(this.options.reportError ? { reportError: this.options.reportError } : {}),
       };
       const seedMessage = this.repository.read().messages[initial.messageKey]!;
-      if (snapshot.replyExecution.backend === 'dsh-session' && this.options.generateDshReply?.waitForIdle) {
+      if (!group && snapshot.replyExecution.backend === 'dsh-session' && this.options.generateDshReply?.waitForIdle) {
         step('session-wait-idle', 'reply');
         await this.options.generateDshReply.waitForIdle(seedMessage, preparationContext);
       }
-      let inputMessages = [seedMessage];
-      let topicMode: Mode | undefined;
-      let messageAnalyses: ReadonlyMap<string, MessageAnalysis> | undefined;
-      if (this.options.topicIndex) {
+      let inputMessages = group ? group.members.map(member => member.message) : [seedMessage];
+      let topicMode: Mode | undefined = group?.mode;
+      let messageAnalyses: ReadonlyMap<string, MessageAnalysis> | undefined = group
+        ? new Map(group.members.map(member => [member.message.key, member.analysis])) : undefined;
+      if (!group && this.options.topicIndex) {
         step('topic-selection', 'router');
         const selected = await selectReplyInputs({ repository: this.repository, policy: this.policy,
           index: this.options.topicIndex, analyse: (message, ctx, prior) => this.messageRouter.analyse(message, ctx, prior), leader: this.reply(replyId), snapshot,
@@ -327,9 +409,9 @@ export class OnlinePipeline {
       };
       diagnostic.sensitiveTexts.push(message.text, message.sanitizedEventJson, snapshot.personality.systemPrompt,
         snapshot.personality.background, snapshot.personality.style);
-      let images: readonly ImageBlock[] = []; let imageStatus: readonly ImageReadStatus[] = []; let imageTokenReserve = 0;
+      let images: readonly ImageBlock[] = []; let imageStatus: readonly ImageReadStatus[] = [];
       const imageMessageKeys: string[] = [];
-      let routerImageTokens = 0; let routerImageCapable = false; let imageRouting: ImageRoutingDecision | undefined;
+      let routerImageCapable = false; let imageRouting: ImageRoutingDecision | undefined;
       let classificationIncomplete = false;
       const visualContext = (factualOnly: boolean) => imageRouting ? {
         source: 'current-message-router-image-observation', inferred: true,
@@ -353,7 +435,6 @@ export class OnlinePipeline {
         }
         images = collectedImages; imageStatus = collectedStatus;
         if (observations.length) imageRouting = { mode: topicMode ?? 'chat', images: observations };
-        if (images.length && this.caller.priceImages) imageTokenReserve = this.caller.priceImages('reply', snapshot, images);
       } else if (hasImageInput) {
         let total = 0;
         const combinedCandidates: ImageCandidate[] = [];
@@ -375,7 +456,7 @@ export class OnlinePipeline {
         try {
           await this.authorized(replyId, signal); this.syncAuthorized(replyId, signal);
           this.options.vision?.assertLive?.();
-          if (snapshot.vision.enabled && candidates && this.options.vision && this.caller.supportsImages && this.caller.priceImages
+          if (snapshot.vision.enabled && candidates && this.options.vision && this.caller.supportsImages
             && await this.caller.supportsImages('reply', snapshot, signal)) {
             await this.authorized(replyId, signal); this.options.vision?.assertLive?.();
             if (snapshot.vision.classifyWithRouter) {
@@ -385,21 +466,16 @@ export class OnlinePipeline {
             }
             imagePhase = 'preparation'; step('image-preparation', 'reply');
             const prepared = await this.options.vision.processor.prepare(candidates, snapshot.vision, {
-              signal, deadlineAt: initial.deadlineAt,
+              signal, deadlineAt,
               authorize: () => this.authorized(replyId, signal), check: () => this.syncAuthorized(replyId, signal)
             });
             this.options.vision.assertLive?.();
             images = prepared.images; imageStatus = prepared.status;
-            imagePhase = 'pricing'; step('image-pricing', 'reply');
-            if (images.length) {
-              imageTokenReserve = this.caller.priceImages('reply', snapshot, images);
-              if (routerImageCapable) routerImageTokens = this.caller.priceImages('router', snapshot, images);
-            }
           } else imageStatus = unavailable(candidates ? 'image-capability-unavailable' : 'image-input-unavailable');
         } catch (error) {
           this.diagnostic(replyId, error, `reply:${imageFailureCode(error, imagePhase)}`);
           await this.authorized(replyId, signal); this.syncAuthorized(replyId, signal);
-          images = []; imageTokenReserve = 0; routerImageTokens = 0;
+          images = [];
           const reason = imageFailureCode(error, imagePhase);
           if (error instanceof StageError) await this.error(replyId, new StageError(error.stage, reason));
           imageStatus = unavailable(reason);
@@ -421,39 +497,21 @@ export class OnlinePipeline {
       const system = replySystem(snapshot) + (inputMessages.length > 1
         ? '\ncurrent.messages 是本轮按接收顺序合并的同主题原始消息，请综合回复一次，保留不同作者及问题的区别；current.text 仅为最早消息，不要忽略 messages 中的补充。imageSources 关联图片与原始消息。'
         : '');
-      // Reserve the longer freshness label: a background dirty commit may happen
-      // after this reservation without being allowed to steal final reply capacity.
-      const maxBudget = snapshot.budgets.onlineTokensPerMinute * Math.max(1, Math.ceil(snapshot.budgets.onlineDeadlineMs / 60_000));
-      const reserve = () => estimateTextTokens(system) + estimateTextTokens(JSON.stringify({
-        current,
-        recent: recentData().map(item => ({ ...item, freshness: 'pending_refresh' })),
-        ...(hasImageInput ? { imageStatus } : {}),
-        evidence: [], synthesis: null, memoryStatus: 'no-authorized-memory-evidence'
-      }))
-        + snapshot.budgets.evidenceMaxTokens + MAX_SYNTHESIS_BYTES + snapshot.routes.reply.maxOutputTokens + imageTokenReserve
-        + (snapshot.vision.classifyWithRouter ? 4096 + 512 : 0);
-      if (images.length && reserve() > maxBudget) {
-        images = []; imageTokenReserve = 0;
-        imageStatus = imageStatus.map(item => ({ index: item.index, state: 'unavailable', code: 'image-token-budget' }));
-        await this.error(replyId, new StageError('reply', 'image-token-budget'));
-      }
-      const budget = new CallBudget(initial.deadlineAt, snapshot.budgets.onlineMaxLlmCalls, maxBudget, true, reserve());
-      budget.calls = preparationBudget.calls;
-      budget.reservedTokens = preparationBudget.reservedTokens;
-      const nonReplyDeadline = initial.deadlineAt - Math.min(snapshot.routes.reply.timeoutMs, Math.max(0, initial.deadlineAt - this.now()));
+      const budget = preparationBudget;
+      const nonReplyDeadline = deadlineAt - Math.min(snapshot.routes.reply.timeoutMs, Math.max(0, deadlineAt - this.now()));
       const context = (stage: Stage): CallContext => ({
         snapshot, budget, signal, replyId,
         ...(this.options.reportError ? { reportError: this.options.reportError } : {}),
         diagnosticOptions: { ...this.options.diagnosticOptions,
           sensitiveTexts: [...(this.options.diagnosticOptions?.sensitiveTexts ?? []), ...diagnostic.sensitiveTexts] },
-        deadlineAt: stage === 'reply' ? initial.deadlineAt : nonReplyDeadline,
+        deadlineAt: stage === 'reply' ? deadlineAt : nonReplyDeadline,
         authorize: () => this.authorized(replyId, signal),
         validateLive: () => { try { this.syncAuthorized(replyId, signal); return true; } catch { return false; } },
         ...(this.options.vision?.assertLive ? { assertImagesLive: this.options.vision.assertLive } : {}),
-        ...(this.options.beforeCall ? { beforeDispatch: (s: Stage, tokens: number) => this.options.beforeCall!(snapshot, s, tokens) } : {}),
+        ...(this.options.beforeCall ? { beforeDispatch: (s: Stage) => this.options.beforeCall!(snapshot, s) } : {}),
       });
       const quality = async <T>(stage: Stage, phase: string, work: () => Promise<T>, fallback: () => T): Promise<T> => {
-        step(phase, stage); diagnostic.deadlineAt = Math.min(initial.deadlineAt, nonReplyDeadline);
+        step(phase, stage); diagnostic.deadlineAt = Math.min(deadlineAt, nonReplyDeadline);
         try { return await work(); }
         catch (error) {
           this.diagnostic(replyId, error);
@@ -478,7 +536,7 @@ export class OnlinePipeline {
             const result = await this.caller.structured('router', IMAGE_ROUTER_SYSTEM,
               { current: { text: item.text }, imageStatus: imageStatus.filter(status => imageMessageKeys[status.index - 1] === item.key), availableImageIndices },
               value => parseImageRouting(value, availableImageIndices),
-              { ...context('router'), images: ownedImages, imageTokenReserve: this.caller.priceImages?.('router', snapshot, ownedImages) ?? routerImageTokens });
+              { ...context('router'), images: ownedImages });
             classifiedImages.push(...result.images);
             if (result.mode === 'reflect' || (result.mode === 'recall' && mode === 'chat')) mode = result.mode;
           }
@@ -568,7 +626,6 @@ export class OnlinePipeline {
       step('reply', 'reply');
       let call = context('reply');
       call.images = images;
-      call.imageTokenReserve = imageTokenReserve;
       let output: string;
       try {
         output = snapshot.replyExecution.backend === 'dsh-session'
@@ -577,21 +634,20 @@ export class OnlinePipeline {
 
       } catch (error) {
         // These exact failures are raised before stream() starts. Never retry a dispatched reply.
-        const safeToRemove = ['image-capability-unavailable', 'image-pricing-unavailable', 'image-pricing-invalid', 'image-pricing-changed',
-          'input-budget-or-context-unobservable', 'token-budget', 'quota-request-exceeds-window', 'dispatch-deferred'];
+        const safeToRemove = ['image-capability-unavailable', 'image-capability-changed', 'image-input-invalid', 'vision-attachments-revoked',
+          'input-budget-or-context-unobservable'];
         // A later DSH tool step can fail with these same budget codes after earlier side effects.
         // Never replay a multi-step Agent turn as an image/text fallback.
         if (snapshot.replyExecution.backend === 'dsh-session' || !images.length
           || !(error instanceof StageError) || !safeToRemove.includes(error.code)) throw error;
         await this.authorized(replyId, signal);
         await this.error(replyId, error);
-        images = []; imageTokenReserve = 0;
+        images = [];
         imageStatus = imageStatus.map(item => ({ ...item, state: 'unavailable', code: 'image-input-budget-or-capability' }));
 
         call = context('reply');
         call.images = images;
-        call.imageTokenReserve = imageTokenReserve;
-        output = await this.caller.text('reply', system, replyPayload, call);
+        output = await this.caller.text('reply', system, { ...replyPayload, imageStatus }, call);
       }
       if (hasImageInput) {
         const failed = imageStatus.filter(item => item.state === 'unavailable').map(item => item.index);
@@ -615,7 +671,7 @@ export class OnlinePipeline {
       signal.throwIfAborted();
       // Composition MUST inject the same lifecycle signal into Outbox.authorizeReply's live guard.
       step('outbox-send', 'reply');
-      return await this.outbox.send(replyId);
+      return await this.outbox.send(replyId, group ? deadlineAt : undefined);
     } catch (error) {
       await this.error(replyId, error); // Storage/owner failure propagates instead of pretending no send occurred.
       await this.repository.transact({ kind: 'metadata', fence: this.repository.fence }, draft => {

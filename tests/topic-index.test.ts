@@ -168,9 +168,12 @@ test('shared document remains until last reference finishes; merged leader compl
   await f.index.cleanup();
   assert.equal(f.knowledge.docs.size, 1); assert.equal(Object.keys(f.f.repository.read().topicIndex!.documents).length, 2);
   const replies = Object.values(f.f.repository.read().replies);
-  await f.f.repository.transact({ kind: 'metadata', fence: f.f.repository.fence }, state => {
-    state.replies[replies[2]!.replyId]!.mergedInto = replies[1]!.replyId;
-    state.replies[replies[1]!.replyId]!.state = 'completed';
+  const [main, follower] = replies.slice(1) as [typeof replies[number], typeof replies[number]];
+  const provenance = { ...main.provenance, messageKeys: [main.messageKey, follower.messageKey] };
+  await f.f.repository.transact({ kind: 'content', fence: f.f.repository.fence, botId: f.messages[1]!.botId,
+    personalityId: f.messages[1]!.personalityId, provenance }, state => {
+    state.replies[follower.replyId]!.mergedInto = main.replyId;
+    Object.assign(state.replies[main.replyId]!, { state: 'completed', provenance, inputMessageKeys: provenance.messageKeys });
   });
   f.knowledge.failDelete(true);
   await assert.rejects(f.index.cleanup(), /topic-index-cleanup-incomplete/);
@@ -178,6 +181,20 @@ test('shared document remains until last reference finishes; merged leader compl
   assert.equal(f.f.repository.read().replies[replies[1]!.replyId]!.state, 'completed');
   f.knowledge.failDelete(false); await f.index.cleanup();
   assert.equal(f.knowledge.docs.size, 0); assert.deepEqual(f.f.repository.read().topicIndex!.documents, {});
+});
+
+test('new group topic replaces the legacy value; forgetting a chat dependency deletes every derived document', async () => {
+  const f = await fixture(3);
+  await f.index.select(f.input);
+  const provenance = { complete: true as const, sourceRefs: [f.messages[0]!.sourceRef],
+    messageKeys: f.messages.map(message => message.key), dependencyVersions: [] };
+  await f.index.select({ ...f.input, topics: f.input.topics.map(topic => ({ ...topic, topic: 'from new batch', provenance })) });
+  assert.deepEqual([...f.knowledge.docs.values()].map(doc => doc.rawText), ['from new batch']);
+  assert.deepEqual(await f.index.readTopics(f.input), []);
+  await f.f.repository.recordDeletion('forget-topic-context', { kind: 'messages', messageKeys: [f.messages[2]!.key] });
+  await f.index.cleanup();
+  assert.equal(f.knowledge.docs.size, 0);
+  assert.deepEqual(f.f.repository.read().topicIndex!.documents, {});
 });
 
 test('late cancelled write and writes rejecting after persistence reconcile before cleanup, including forgotten intents', async () => {

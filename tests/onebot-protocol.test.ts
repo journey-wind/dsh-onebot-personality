@@ -6,7 +6,6 @@ import {
   DEFAULT_OUTGOING_LIMITS,
   ProtocolError,
   decodeCQText,
-  matchesTrigger,
   messageIdempotencyKey,
   normalizeMessageEvent,
   normalizeMessageId,
@@ -23,7 +22,6 @@ import {
 const BOT = '10001';
 const USER = '20002';
 const GROUP = '30003';
-const persona = { botId: BOT, name: '小月', aliases: ['Moonlight'] };
 const textSegment = (text: string) => ({ type: 'text', data: { text } });
 function groupEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -71,7 +69,6 @@ test('CQ decoding performs one escaping layer, with comma decoding only in param
   assert.equal(decodeCQText('&amp;#91;&#91;x&#93;&#44;', true), '&#91;[x],');
   const segments = parseCQMessage('&#91;CQ:at,qq=10001&#93; &amp;#91;CQ:at,qq=10001&amp;#93;');
   assert.deepEqual(segments, [{ type: 'text', text: '[CQ:at,qq=10001] &#91;CQ:at,qq=10001&#93;' }]);
-  assert.equal(matchesTrigger({ botId: BOT, segments }, persona), false);
 });
 
 test('CQ text, at, reply and nontext metadata are distinctly normalized', () => {
@@ -88,7 +85,6 @@ test('array text is already decoded and CQ-looking array text stays plain text',
   const value = '&amp; &#91;CQ:at,qq=10001&#93; [CQ:at,qq=10001]';
   const result = normalizeSegments([textSegment(value)]);
   assert.deepEqual(result, [{ type: 'text', text: value }]);
-  assert.equal(matchesTrigger({ botId: BOT, segments: result }, persona), false);
 });
 
 test('CQ parsing rejects ambiguous duplicate/broken parameters and invalid at/reply data', () => {
@@ -99,7 +95,7 @@ test('CQ parsing rejects ambiguous duplicate/broken parameters and invalid at/re
   expectCode(() => parseCQMessage('[CQ:reply]'), 'MISSING_MESSAGE_ID');
   expectCode(() => parseCQMessage('[CQ:node,content=[CQ:at,qq=10001]]'), 'INVALID_CQ');
   const quoted = parseCQMessage('[CQ:node,content=&#91;CQ:at&#44;qq=10001&#93;小月]');
-  assert.equal(matchesTrigger({ botId: BOT, segments: quoted }, persona), false);
+  assert.deepEqual(quoted, [{ type: 'metadata', kind: 'node', placeholder: '[node]' }]);
   // Unclosed syntax is literal text, not executable CQ.
   assert.deepEqual(parseCQMessage('[CQ:at,qq=10001'), [{ type: 'text', text: '[CQ:at,qq=10001' }]);
 });
@@ -125,7 +121,6 @@ test('metadata placeholders discard quote bodies, filenames, URLs and sender nic
     ],
   });
   const message = normalized(event);
-  assert.equal(matchesTrigger(message, persona), false);
   const persisted = JSON.stringify(message);
   assert.equal(persisted.includes('小月'), false);
   assert.equal(persisted.includes('invalid.example'), false);
@@ -160,6 +155,16 @@ test('events require bot identity, message type, stable message ID, author, time
     [{ message: [{ type: 'image', data: null }] }, 'INVALID_SEGMENT'],
   ];
   for (const [override, code] of cases) expectCode(() => normalized(groupEvent(override)), code);
+});
+
+test('absent event time uses one supplied receipt time without changing message identity', () => {
+  const { time: _time, ...event } = groupEvent();
+  const receipt = 1_800_000_001_250;
+  const first = normalizeMessageEvent(event, { expectedSelfId: BOT, receivedAt: receipt });
+  const duplicate = normalizeMessageEvent(event, { expectedSelfId: BOT, receivedAt: receipt + 1000 });
+  assert.equal(first?.eventTimeMs, 1_800_000_001_000);
+  assert.equal(first?.idempotencyKey, duplicate?.idempotencyKey);
+  expectCode(() => normalizeMessageEvent({ ...event, time: null }, { expectedSelfId: BOT, receivedAt: receipt }), 'INVALID_TIME');
 });
 
 test('message normalization preserves canonical conversation identity and event time', () => {
@@ -258,31 +263,11 @@ test('invalid limits and invalid Unicode fail with explicit codes', () => {
   expectCode(() => splitOutgoingText('a', { maxUtf8BytesPerSegment: Infinity }), 'INVALID_LIMIT');
 });
 
-test('only the current verified bot at triggers; at all and other bots do not', () => {
-  for (const [target, expected] of [[BOT, true], ['99999', false], ['all', false]] as const) {
+test('at segments retain exact bot, other-user and all targets without reply-trigger filtering', () => {
+  for (const target of [BOT, '99999', 'all']) {
     const message = normalized(groupEvent({ message: [{ type: 'at', data: { qq: target } }] }));
-    assert.equal(matchesTrigger(message, persona), expected);
+    assert.deepEqual(message.segments, [{ type: 'at', target }]);
   }
-  expectCode(() => matchesTrigger(normalized(groupEvent()), { ...persona, botId: '99999' }), 'BOT_ID_MISMATCH');
-});
-
-test('names and aliases match deterministic direct text only; metadata cannot bridge text runs', () => {
-  assert.equal(matchesTrigger(normalized(groupEvent({ message: [textSegment('你好小月呀')] })), persona), true);
-  assert.equal(matchesTrigger(normalized(groupEvent({ message: [textSegment('hi Moonlight!')] })), persona), true);
-  assert.equal(matchesTrigger(normalized(groupEvent({ message: [textSegment('hi moonlight!')] })), persona), false);
-  assert.equal(matchesTrigger(normalized(groupEvent({ message: [textSegment('小'), textSegment('月')] })), persona), true);
-  assert.equal(matchesTrigger(normalized(groupEvent({ message: [textSegment('小'), { type: 'image', data: {} }, textSegment('月')] })), persona), false);
-  // Hand-copied quotations are ordinary direct text; no semantic quotation detector is claimed.
-  assert.equal(matchesTrigger(normalized(groupEvent({ message: [textSegment('引用：“小月你好”')] })), persona), true);
-});
-
-test('empty, one-point, whitespace-padded and multiline trigger names are configuration errors', () => {
-  const message = normalized(groupEvent({ message: [{ type: 'at', data: { qq: BOT } }] }));
-  for (const alias of ['', '月', '🙂', ' 小月', '小月 ', '小\n月', '小\t月']) {
-    expectCode(() => matchesTrigger(message, { ...persona, aliases: [alias] }), 'INVALID_TRIGGER');
-  }
-  expectCode(() => matchesTrigger(message, { ...persona, name: '' }), 'INVALID_TRIGGER');
-  assert.equal(matchesTrigger(message, { botId: BOT, name: '🙂🙂' }), true);
 });
 
 test('known secret masking covers configured literals, auth, keys, JWTs, credential URLs and assignments', () => {
@@ -315,7 +300,6 @@ test('normalization discards auth-bearing raw fields and masks all retained dire
   assert.equal(persisted.includes('authorization'), false);
   assert.equal(persisted.includes('headers'), false);
   assert.equal(message.text.includes('小月'), true);
-  assert.equal(matchesTrigger(message, persona), true);
 });
 
 test('credential-bearing stable IDs are rejected rather than persisted or silently changed', () => {

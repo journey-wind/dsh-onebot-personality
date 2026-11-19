@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseConfig, selectPersonality, STAGES } from '../src/config.js';
+import { Config, parseConfig, PlainConfig, RETIRED_TOKEN_BUDGET_FIELDS, selectPersonality, STAGES } from '../src/config.js';
 import { createSnapshot, inheritRoute, resolveFiveRoutes } from '../src/llm/routes.js';
 import type { ModelSelection } from '../src/llm/routes.js';
 
@@ -18,6 +18,35 @@ test('default configuration is disabled with empty allowlists and distinct stage
   assert.equal(persona.id, 'assistant-main');
   assert.equal(inheritRoute(persona.models.router, config.models.router, defaultModel, 'router').maxOutputTokens, 256);
   assert.equal(inheritRoute(persona.models.retain, config.models.retain, defaultModel, 'retain').timeoutMs, 60000);
+});
+
+test('new message quiet period defaults to five seconds and accepts bounded integer milliseconds', () => {
+  assert.equal(parseConfig().budgets.newMessageWaitMs, 5000);
+  for (const newMessageWaitMs of [0, 1000, 5000, 600_000]) {
+    assert.equal(parseConfig({ budgets: { newMessageWaitMs } }).budgets.newMessageWaitMs, newMessageWaitMs);
+  }
+  for (const newMessageWaitMs of [-1, 0.5, 600_001, NaN, Infinity, '5000']) {
+    assert.throws(() => parseConfig({ budgets: { newMessageWaitMs } }));
+  }
+});
+
+test('legacy token quotas are stripped without hiding unrelated config mistakes or capacity limits', () => {
+  const retired = Object.fromEntries(RETIRED_TOKEN_BUDGET_FIELDS.map(key => [key, 1]));
+  const legacy = Object.freeze({ budgets: Object.freeze({ ...retired, onlineRequestsPerMinute: 5, evidenceMaxTokens: 128 }),
+    models: { reply: { maxOutputTokens: 100 } } });
+  const parsed = parseConfig(legacy);
+  assert.equal(parsed.onebot.enabled, false);
+  assert.equal(parsed.budgets.onlineRequestsPerMinute, 5);
+  assert.equal(parsed.budgets.evidenceMaxTokens, 128);
+  assert.equal(parsed.models.reply.maxOutputTokens, 100);
+  for (const key of RETIRED_TOKEN_BUDGET_FIELDS) {
+    assert.equal(Object.hasOwn(parsed.budgets, key), false);
+    assert.equal(Object.hasOwn(legacy.budgets, key), true);
+    assert.equal(Object.hasOwn(PlainConfig.dict!.budgets!.dict!, key), false);
+    assert.equal(Object.hasOwn(Config.dict!.budgets!.dict!, key), false);
+  }
+  assert.throws(() => parseConfig({ budgets: { ...retired, unexpectedQuota: 12 } }), /unknown-config-field/);
+  assert.throws(() => parseConfig({ onlineTokensPerMinute: 1 }), /unknown-config-field/);
 });
 
 test('route pairs cannot be partial, implicit or whitespace-padded', () => {

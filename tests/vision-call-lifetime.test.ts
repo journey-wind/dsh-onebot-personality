@@ -34,7 +34,7 @@ function fixture() {
   const caller = new StageCaller(llm, 131_072, () => epoch);
   const budget = new CallBudget(Date.now() + 30_000, 4, 1_000_000, false);
   const context: CallContext = { snapshot, budget, signal: new AbortController().signal,
-    images: [image], imageTokenReserve: caller.priceImages('reply', snapshot, [image]),
+    images: [image],
     authorize: async () => { onAuthorize(); }, validateLive: () => sourceLive,
     beforeDispatch: async () => { quotaCalls++; onQuota(); },
     assertImagesLive: () => { leaseReads++; if (!live) throw new AttachmentLeaseError('vision-attachments-revoked'); } };
@@ -77,7 +77,7 @@ test('source authorization is checked before image lifetime and cannot be downgr
 });
 
 test('text-only fallback never borrows a revoked image lease', async () => {
-  const f = fixture(); f.revoke(); const { images: _images, imageTokenReserve: _reserve, ...text } = f.context;
+  const f = fixture(); f.revoke(); const { images: _images, ...text } = f.context;
   assert.equal(await f.caller.text('reply', 'trusted', {}, text), 'offline-output');
   assert.equal(f.leaseReads, 0); assert.equal(f.requests[0]!.messages[0]!.content.some(block => block.type === 'image'), false);
 });

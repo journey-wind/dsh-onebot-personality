@@ -538,7 +538,12 @@ export class BankCoordinator {
         && (intent.externalWrite === 'unknown' || intent.externalWrite === 'in_flight'))
         || Object.values(draft.maintenance).some(work => work.mutation && affected(work.mutation.provenance, task.target)
           && (work.mutation.externalWrite === 'unknown' || work.mutation.externalWrite === 'in_flight'));
-      const complete = !unknown && remainingIds.size === 0;
+      const pendingTopics = Object.entries(draft.topicIndex?.documents ?? {}).some(([messageKey, entry]) => {
+        if (entry.provenance) return affected(entry.provenance, task.target);
+        const message = draft.messages[messageKey];
+        return !!message && affected({ complete: true, sourceRefs: [message.sourceRef], messageKeys: [messageKey], dependencyVersions: [] }, task.target);
+      });
+      const complete = !unknown && remainingIds.size === 0 && !pendingTopics;
       task.externalWriteUnknown = unknown; task.docIdsPending = [...remainingIds];
       for (const intent of Object.values(draft.intents)) if (affected(intent.provenance, task.target)) {
         intent.docIds = intent.docIds.filter(id => remainingIds.has(id));

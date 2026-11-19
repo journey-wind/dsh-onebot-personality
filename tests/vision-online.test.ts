@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { GenerateOptions, ImageBlock, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm';
-import { StageCaller, StageError, estimateTextTokens, estimateNativeImageTokens } from '../src/llm/calls.js';
+import { StageCaller, StageError } from '../src/llm/calls.js';
 import { OnlinePipeline } from '../src/runtime/online.js';
 import type { GenerateDshReply } from '../src/llm/dsh-reply.js';
 import { Outbox } from '../src/runtime/outbox.js';
@@ -12,24 +12,24 @@ import { runtimeFixture } from './helpers/runtime.js';
 const block: ImageBlock = { type: 'image', attachment: { attachmentId: `sha256:${'a'.repeat(64)}` as ImageBlock['attachment']['attachmentId'],
   mediaType: 'image/png', bytes: 100, width: 20, height: 10 } };
 const sourceUrl = 'https://images.example.com/picture?private-locator=DO_NOT_PERSIST';
-async function fixture(options: { enabled?: boolean; supported?: boolean; missing?: boolean; pricing?: boolean; generateDshReply?: GenerateDshReply } = {}) {
+async function fixture(options: { enabled?: boolean; supported?: boolean; missing?: boolean; billingThrows?: boolean; generateDshReply?: GenerateDshReply } = {}) {
   const enabled = options.enabled ?? true;
   const f = await runtimeFixture({
     ...(options.generateDshReply ? { replyExecution: { backend: 'dsh-session', workspaceRoot: 'C:/offline-test' } } : {}),
     budgets: { onlineMaxLlmCalls: 2 }, vision: enabled ? { enabled: true, confirmImageDisclosure: true, allowedHosts: ['images.example.com'] } : {} });
-  const admitted = await f.admit({ message: [{ type: 'at', data: { qq: '100' } }, { type: 'text', data: { text: '看这张图' } },
+  const admitted = await f.admit({ message_type: 'private', message: [{ type: 'at', data: { qq: '100' } }, { type: 'text', data: { text: '看这张图' } },
     { type: 'image', data: { url: sourceUrl, file: 'not-a-local-path' } }] });
   assert.ok(admitted.status === 'accepted' && admitted.replyId);
   const replyId = admitted.replyId;
   const signal = new AbortController();
-  const calls: GenerateOptions[] = []; const sent: string[] = []; const reservations: { model: string; tokens: number }[] = [];
-  let price = 2000; let supported = options.supported ?? true; let contextWindow = 1_000_000; let processed = 0; let preparedReply = 0;
+  const calls: GenerateOptions[] = []; const sent: string[] = []; const reservations: string[] = [];
+  let supported = options.supported ?? true; let contextWindow = 1_000_000; let processed = 0; let preparedReply = 0;
   let onPrepare: ((model: string, replyCount: number) => void) | undefined;
   let onStream: ((model: string) => void | Promise<void>) | undefined;
   let onImage: (() => void | Promise<void>) | undefined;
   let result: PreparedVision = { images: [block], status: [{ index: 1, state: 'ready', code: 'image-ready' }] };
   const llm: Pick<LlmRuntime, 'prepareCall' | 'imageRequestPricing'> = {
-    imageRequestPricing: () => options.pricing === false ? undefined : ({ priceImages: images => images.map(() => ({ visualTokens: price, text: 'bounded image handle' })) }),
+    imageRequestPricing: () => { if (options.billingThrows) throw new Error('billing unavailable'); return undefined; },
     prepareCall: async config => {
       if (config.model === 'reply') preparedReply++;
       onPrepare?.(config.model, preparedReply);
@@ -61,17 +61,18 @@ async function fixture(options: { enabled?: boolean; supported?: boolean; missin
   const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async () => { throw new Error('unexpected recall'); } }, caller, outbox, {
     signal: signal.signal, now: () => f.now,
     ...(options.generateDshReply ? { generateDshReply: options.generateDshReply } : {}),
-    beforeCall: async (_snapshot, stage, tokens) => { reservations.push({ model: stage, tokens }); },
+    beforeCall: async (_snapshot, stage) => { reservations.push(stage); },
     vision: { takeCandidates: (_key, hash) => {
       assert.equal(hash, f.repository.read().messages[admitted.messageKey]!.bodyHash);
       return options.missing ? undefined : [{ index: 1, url: sourceUrl }];
     }, processor: { prepare: async (candidates, _config, ctx) => {
+      if (options.missing) { assert.equal(candidates[0]!.url, undefined); return { images: [], status: [{ index: 1, state: 'unavailable', code: 'image-input-unavailable' }] }; }
       processed++; assert.equal(candidates[0]!.url, sourceUrl); await ctx.authorize(); ctx.check(); await onImage?.(); ctx.check(); return result;
     } } },
   });
   return { f, replyId, pipeline, caller, calls, sent, reservations, outbox, policy, signal,
     bumpImageEpoch() { imageEpoch = Object.freeze({}); },
-    get processed() { return processed; }, setSupported(value: boolean) { supported = value; }, setPrice(value: number) { price = value; },
+    get processed() { return processed; }, setSupported(value: boolean) { supported = value; },
     setContext(value: number) { contextWindow = value; }, setResult(value: PreparedVision) { result = value; },
     setPrepareHook(hook: typeof onPrepare) { onPrepare = hook; }, setStreamHook(hook: typeof onStream) { onStream = hook; }, setImageHook(hook: typeof onImage) { onImage = hook; },
   };
@@ -84,16 +85,16 @@ test('DSH later-step budget failure never replays tool side effects as an image 
     assert.ok(input.context.images?.length);
     assert.match(input.system, /可以按宿主权限使用工具/);
     assert.doesNotMatch(input.system, /不调用工具/);
-    throw new StageError('reply', 'token-budget');
+    throw new StageError('reply', 'call-budget');
   } });
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'failed');
   assert.equal(turns, 1);
   assert.equal(s.sent.length, 0);
-  assert.ok(result.stageErrors?.includes('reply:token-budget'));
+  assert.ok(result.stageErrors?.includes('reply:call-budget'));
 });
 
-test('vision routes only current images to reply, prices them, and retains no visual reply experience or URL', async () => {
+test('vision routes only current images to reply and retains no visual reply experience or URL', async () => {
   const s = await fixture();
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed'); assert.equal(result.imageInput, true);
@@ -101,9 +102,7 @@ test('vision routes only current images to reply, prices them, and retains no vi
   assert.equal(s.calls[0]!.messages[0]!.content.some(item => item.type === 'image'), false);
   assert.equal(s.calls[1]!.messages[0]!.content.filter(item => item.type === 'image').length, 1);
   assert.equal(JSON.stringify(s.calls).includes('DO_NOT_PERSIST'), false);
-  const reply = s.calls[1]!; const text = reply.messages[0]!.content[0]; assert.ok(text?.type === 'text');
-  const expected = estimateTextTokens(reply.system!) + estimateTextTokens(text.text) + 2000 + estimateTextTokens('bounded image handle') + reply.maxTokens!;
-  assert.equal(s.reservations.find(item => item.model === 'reply')!.tokens, expected);
+  assert.deepEqual(s.reservations, ['router', 'reply']);
   const state = s.f.repository.read();
   assert.equal(Object.values(state.tasks).filter(task => task.kind === 'experience').length, 0);
   assert.ok(Object.values(state.segments).every(segment => segment.text === undefined));
@@ -124,7 +123,7 @@ test('disabled vision leaves original text path and experience unchanged', async
 });
 
 for (const options of [{ supported: false }, { missing: true }]) {
-  test(`unavailable image support/cache/pricing degrades honestly without image dispatch: ${JSON.stringify(options)}`, async () => {
+  test(`unavailable image support/cache degrades honestly without image dispatch: ${JSON.stringify(options)}`, async () => {
     const s = await fixture(options); const result = await s.pipeline.run(s.replyId);
     assert.equal(result.state, 'completed'); assert.match(s.sent[0]!, /第1张图片本次未读取/);
     assert.ok(result.stageErrors?.some(code => code.startsWith('reply:image:')));
@@ -135,15 +134,13 @@ for (const options of [{ supported: false }, { missing: true }]) {
   });
 }
 
-test('missing route image pricing uses explicit heuristic while dispatching native reply images', async () => {
-  const s = await fixture({ pricing: false });
+test('throwing billing metadata does not block native reply images', async () => {
+  const s = await fixture({ billingThrows: true });
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed'); assert.equal(s.processed, 1);
   const reply = s.calls.at(-1)!;
   assert.equal(reply.messages[0]!.content.some(item => item.type === 'image'), true);
-  const text = reply.messages[0]!.content[0]; assert.ok(text?.type === 'text');
-  const expected = estimateTextTokens(reply.system!) + estimateTextTokens(text.text) + estimateNativeImageTokens([block]) + reply.maxTokens!;
-  assert.equal(s.reservations.find(item => item.model === 'reply')!.tokens, expected);
+  assert.deepEqual(s.reservations, ['router', 'reply']);
   assert.equal(result.stageErrors?.some(item => item.includes('image-capability-unavailable')) ?? false, false);
 });
 
@@ -164,14 +161,8 @@ test('provider epoch changes during final preparation downgrade before dispatch 
   assert.equal(s.calls.at(-1)!.messages[0]!.content.some(item => item.type === 'image'), false);
 });
 
-test('pricing increases after router cannot silently consume the reserved image budget', async () => {
-  const s = await fixture(); s.setStreamHook(model => { if (model === 'router') s.setPrice(50_000); });
-  assert.equal((await s.pipeline.run(s.replyId)).state, 'completed');
-  assert.match(s.sent[0]!, /图片本次未读取/); assert.equal(s.calls.filter(call => call.model === 'reply').length, 1);
-});
-
 test('context overflow caused by images falls back to bounded text before dispatch', async () => {
-  const s = await fixture(); s.setPrice(100_000); s.setContext(10_000);
+  const s = await fixture(); s.setContext(8_000);
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed'); assert.match(s.sent[0]!, /图片本次未读取/);
   assert.equal(s.calls.filter(call => call.model === 'reply').length, 1);
@@ -269,6 +260,6 @@ test('StageCaller refuses image blocks in recall/reflect/retain stages before an
   const { CallBudget } = await import('../src/llm/calls.js');
   const snapshot = materializeSnapshot(s.f.repository.read().snapshots[s.f.repository.read().replies[s.replyId]!.snapshotId]);
   await assert.rejects(s.caller.text('recall', 'trusted', {}, { snapshot, budget: new CallBudget(Date.now() + 5000, 12, 1_000_000),
-    images: [block], imageTokenReserve: 10_000, signal: s.signal.signal, authorize: async () => {} }), (error: unknown) => error instanceof StageError && error.code === 'images-require-router-or-reply');
+    images: [block], signal: s.signal.signal, authorize: async () => {} }), (error: unknown) => error instanceof StageError && error.code === 'images-require-router-or-reply');
   assert.equal(s.calls.length, 0);
 });

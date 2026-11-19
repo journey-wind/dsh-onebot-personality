@@ -20,8 +20,8 @@ export interface RetainWorkerOptions {
   isLive?: () => boolean;
   now?: () => number;
   derived: { markDirty(lease: TaskLease, memoryIds: readonly string[]): Promise<void> };
-  admitCall?: (lease: TaskLease, tokens: number) => Promise<void>;
-  beforeCall?: (lease: TaskLease, tokens: number) => Promise<void>;
+  admitCall?: (lease: TaskLease) => Promise<void>;
+  beforeCall?: (lease: TaskLease) => Promise<void>;
 }
 function sameClosure(a: Provenance, b: Provenance): boolean {
   return fingerprint(unionProvenance(a)) === fingerprint(unionProvenance(b));

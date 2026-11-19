@@ -1,6 +1,6 @@
 import { fingerprint } from '../llm/routes.js';
 import type { KnowledgeService, DocumentDetail, DocumentSummary } from 'dsh-knowledge/knowledge';
-import type { MessageRecord, ControlState } from '../storage/model.js';
+import type { MessageRecord, ControlState, Provenance } from '../storage/model.js';
 import { ControlRepository } from '../storage/repository.js';
 
 /** This namespace is separate from every long-term memory bank. */
@@ -10,7 +10,7 @@ export type TopicKnowledgeService = Pick<KnowledgeService,
   'addTextDocument' | 'deleteDocument' | 'search'>;
 export interface TopicSelectionInput {
   messages: readonly MessageRecord[];
-  topics: readonly { messageKey: string; topic: string; mergeable: boolean; mode?: 'chat' | 'recall' | 'reflect' }[];
+  topics: readonly { messageKey: string; topic: string; mergeable: boolean; mode?: 'chat' | 'recall' | 'reflect'; provenance?: Provenance }[];
   threshold: number;
   signal: AbortSignal;
   deadlineAt: number;
@@ -127,7 +127,12 @@ export class PendingTopicIndex {
     }
     return matches;
   }
-  private readTopic(baseId: string, summary: DocumentSummary, message: MessageRecord, marker: string): DocumentDetail {
+  private marker(baseKey: string, topic: string, provenance?: Provenance): string {
+    return provenance ? fingerprint(['pending-group-topic/v1', baseKey, topic, provenance])
+      : fingerprint(['pending-topic/v1', baseKey, topic]);
+  }
+  private readTopic(baseId: string, summary: DocumentSummary, message: MessageRecord, entry: Entry): DocumentDetail {
+    const { marker, provenance } = entry;
     this.live();
     const doc = this.knowledge.getDocument(summary.id, { includeChunks: false, rawTextLimit: MAX_TOPIC_CHARS + 1 });
     let metadata: Record<string, unknown>;
@@ -138,20 +143,26 @@ export class PendingTopicIndex {
       || (message.conversationType === 'group' ? metadata.group_id !== message.conversationId : metadata.user_id !== message.conversationId)
       || typeof metadata.messageKey !== 'string' || doc.rawTextTruncated || doc.rawText === undefined
       || doc.rawText.length !== doc.charCount || !doc.rawText.trim() || doc.rawText.length > MAX_TOPIC_CHARS
-      || fingerprint(['pending-topic/v1', this.baseKey(message), doc.rawText]) !== marker) {
+      || this.marker(this.baseKey(message), doc.rawText, provenance) !== marker) {
       fail('topic-index-document-invalid');
     }
     return doc;
   }
-  private async index(baseId: string, message: MessageRecord, topic: string, mergeable: boolean, input: TopicSelectionInput, mode: 'chat' | 'recall' | 'reflect' = 'recall') {
+  private async index(baseId: string, message: MessageRecord, topic: string, mergeable: boolean, input: TopicSelectionInput,
+    mode: 'chat' | 'recall' | 'reflect' = 'recall', provenance?: Provenance) {
     await this.authorize(input, [message.key]);
+    const baseKey = this.baseKey(message);
+    const marker = this.marker(baseKey, topic, provenance);
     let entry = this.repository.read().topicIndex?.documents[message.key];
+    if (entry && provenance && entry.marker !== marker) {
+      await this.removeEntry(baseId, message.key, entry);
+      await this.authorize(input, [message.key]);
+      entry = undefined;
+    }
     if (!entry) {
-      const baseKey = this.baseKey(message);
-      const marker = fingerprint(['pending-topic/v1', baseKey, topic]);
       await this.metadata(state => {
         this.check(input); state.topicIndex ??= { bases: {}, documents: {} };
-        state.topicIndex.documents[message.key] ??= { marker, baseKey, mergeable, mode };
+        state.topicIndex.documents[message.key] ??= { marker, baseKey, mergeable, mode, ...(provenance ? { provenance } : {}) };
       });
       entry = this.repository.read().topicIndex!.documents[message.key]!;
     }
@@ -169,7 +180,9 @@ export class PendingTopicIndex {
     }
     if (matches.length !== 1) fail('topic-index-document-ambiguous');
     const summary = matches[0]!;
-    const doc = this.readTopic(baseId, summary, message, entry.marker);
+    // A late SDK write stays discoverable by its marker, even if authorization has since been revoked.
+    await this.authorize(input, [message.key]);
+    const doc = this.readTopic(baseId, summary, message, entry);
     if (entry.docId !== doc.id) {
       const marker = entry.marker;
       await this.metadata(state => {
@@ -191,14 +204,14 @@ export class PendingTopicIndex {
       const result: { messageKey: string; topic: string; mergeable: boolean; mode?: 'chat' | 'recall' | 'reflect' }[] = [];
       for (const message of input.messages) {
         const entry = this.repository.read().topicIndex?.documents[message.key];
-        if (!entry) continue;
+        if (!entry || entry.provenance) continue;
         if (entry.baseKey !== this.baseKey(message)) fail('topic-index-document-scope-conflict');
         const baseId = this.findBase(entry.baseKey);
         if (!baseId) fail('topic-index-base-missing');
         const matches = this.documents(baseId!, entry);
         if (!matches.length && !entry.docId) continue;
         if (matches.length !== 1) fail('topic-index-document-ambiguous');
-        const doc = this.readTopic(baseId!, matches[0]!, message, entry.marker);
+        const doc = this.readTopic(baseId!, matches[0]!, message, entry);
         await this.authorize(input, [message.key]);
         result.push({ messageKey: message.key, topic: doc.rawText!, mergeable: entry.mergeable === true, mode: entry.mode ?? 'recall' });
       }
@@ -239,7 +252,7 @@ export class PendingTopicIndex {
     const indexed = new Map<string, Awaited<ReturnType<PendingTopicIndex['index']>>>();
     for (const message of messages) {
       const topic = topics.get(message.key)!;
-      indexed.set(message.key, await this.index(baseId, message, topic.topic, topic.mergeable, input, topic.mode));
+      indexed.set(message.key, await this.index(baseId, message, topic.topic, topic.mergeable, input, topic.mode, topic.provenance));
     }
     await this.authorize(input, keys);
     if (this.knowledge.getConfigFor(baseId).embeddingProvider === 'none' || !indexed.get(seed.key)!.mergeable) return [seed.key];
@@ -289,33 +302,45 @@ export class PendingTopicIndex {
       return terminal.has(current.state);
     });
   }
+  private removable(messageKey: string, entry: Entry): boolean {
+    if (this.finished(messageKey)) return true;
+    const message = this.repository.read().messages[messageKey];
+    if (!entry.provenance || !message) return false;
+    try {
+      this.repository.assertContentAllowed({ kind: 'content', fence: this.repository.fence,
+        botId: message.botId, personalityId: message.personalityId, provenance: entry.provenance });
+      return false;
+    } catch { return true; }
+  }
+  private async removeEntry(baseId: string, key: string, entry: Entry): Promise<void> {
+    const shared = Object.entries(this.repository.read().topicIndex?.documents ?? {})
+      .some(([otherKey, other]) => otherKey !== key && other.baseKey === entry.baseKey
+        && (other.marker === entry.marker || (entry.docId !== undefined && other.docId === entry.docId))
+        && !this.removable(otherKey, other));
+    if (!shared) {
+      for (const doc of this.documents(baseId, entry)) {
+        this.live();
+        try { await this.knowledge.deleteDocument(doc.id); }
+        catch { /* Deletion may have committed before rejection; enumerate below. */ }
+      }
+      if (this.documents(baseId, entry).length) fail('topic-index-cleanup-incomplete');
+    }
+    await this.metadata(state => {
+      if (state.topicIndex?.documents[key]?.marker === entry.marker) delete state.topicIndex.documents[key];
+    });
+  }
   cleanup(): Promise<void> {
     return this.serial(async () => {
       try {
         this.live(); await this.knowledge.whenReady(); this.live();
         const entries = Object.entries(this.repository.read().topicIndex?.documents ?? {});
-        if (!entries.some(([key]) => this.finished(key))) return;
         let failed = false;
         for (const [key, entry] of entries) {
-          if (!this.finished(key)) continue;
+          if (!this.removable(key, entry)) continue;
           try {
             const baseId = this.findBase(entry.baseKey);
             if (!baseId) fail('topic-index-base-missing');
-            const sharedPending = Object.entries(this.repository.read().topicIndex?.documents ?? {})
-              .some(([otherKey, other]) => otherKey !== key && other.baseKey === entry.baseKey
-                && (other.marker === entry.marker || (entry.docId !== undefined && other.docId === entry.docId))
-                && !this.finished(otherKey));
-            if (!sharedPending) {
-              for (const doc of this.documents(baseId!, entry)) {
-                this.live();
-                try { await this.knowledge.deleteDocument(doc.id); }
-                catch { /* Deletion may have committed before rejection; enumerate below. */ }
-              }
-              if (this.documents(baseId!, entry).length) { failed = true; continue; }
-            }
-            await this.metadata(state => {
-              if (state.topicIndex?.documents[key]?.marker === entry.marker) delete state.topicIndex.documents[key];
-            });
+            await this.removeEntry(baseId!, key, entry);
           } catch { failed = true; }
         }
         if (failed) fail('topic-index-cleanup-incomplete');

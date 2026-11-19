@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { GenerateOptions, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm';
-import { StageCaller, estimateTextTokens } from '../src/llm/calls.js';
+import { StageCaller } from '../src/llm/calls.js';
 import type { CallBudget, CallContext, SchemaParser } from '../src/llm/calls.js';
 import type { Stage } from '../src/config.js';
 import { BankCoordinator, memoryIdFor } from '../src/memory/banks.js';
@@ -309,22 +309,7 @@ test('recent assistant history with pending-refresh dependencies still reaches a
     assert.ok(recent.some(item => item.role === 'assistant' && item.freshness === 'pending_refresh'));
     return { text: '旧摘要仍可参考，具体时间尚不确定。' };
   });
-  const actual = new StageCaller(s.llm);
-  const caller: Pick<StageCaller, 'text' | 'structured'> = {
-    async text(stage, system, data, ctx) {
-      const finalFraming = estimateTextTokens(system) + estimateTextTokens(JSON.stringify(data))
-        + ctx.snapshot.budgets.evidenceMaxTokens + 8192 + ctx.snapshot.routes.reply.maxOutputTokens;
-      assert.ok(ctx.budget.replyTokenReserve >= finalFraming, 'fresh-to-pending metadata growth is reserved before nonreply calls');
-      return actual.text(stage, system, data, ctx);
-    },
-    async structured<T>(stage: Stage, system: string, data: unknown, parser: SchemaParser<T>, ctx: CallContext): Promise<T> {
-      const result = await actual.structured(stage, system, data, parser, ctx);
-      ctx.budget.reservedTokens = ctx.budget.maxReservedTokens - ctx.budget.replyTokenReserve;
-      return result;
-    },
-  };
-  const pipeline = new OnlinePipeline(s.f.repository, s.policy, s.recall, caller, s.outbox, { signal: s.abort.signal, now: () => s.f.now });
-  const result = await pipeline.run(next.replyId);
+  const result = await s.pipeline.run(next.replyId);
   assert.equal(result.state, 'completed'); assert.equal(s.transport.sent.length, 2);
   assert.ok(result.provenance.dependencyVersions.some(dep => dep.memoryId === s.memoryId));
 });
@@ -448,8 +433,8 @@ test('budget of two calls preserves reply after router; retrieval is code-only a
   assert.match(s.transport.sent.join(''), /红茶/); assert.ok(result.stageErrors?.includes('recall:call-budget'));
 });
 
-test('normalized escaped synthesis still fits reply reservation after all nonreply capacity is consumed', async () => {
-  const s = await fixture(true);
+test('normalized escaped synthesis still reaches reply using the reserved final call', async () => {
+  const s = await fixture(true, { budgets: { onlineMaxLlmCalls: 4, onlineTokensPerMinute: 256 } });
   s.llm.put('router', { text: '{"mode":"recall"}' });
   s.llm.put('recall', plan, data => {
     const id = (data.evidence as { evidenceId: string }[])[0]!.evidenceId;
@@ -465,15 +450,14 @@ test('normalized escaped synthesis still fits reply reservation after all nonrep
     async structured<T>(stage: Stage, system: string, data: unknown, parser: SchemaParser<T>, ctx: CallContext): Promise<T> {
       const result = await actual.structured(stage, system, data, parser, ctx);
       if (stage === 'recall' && data !== null && typeof data === 'object' && 'evidence' in data) {
-        // Model accumulated earlier legitimate input reservations at the exact nonreply ceiling.
-        ctx.budget.reservedTokens = ctx.budget.maxReservedTokens - ctx.budget.replyTokenReserve; captured = ctx.budget;
+        captured = ctx.budget;
       }
       return result;
     },
   };
   const pipeline = new OnlinePipeline(s.f.repository, s.policy, s.recall, wrapper, s.outbox, { signal: s.abort.signal, now: () => s.f.now });
   assert.equal((await pipeline.run(s.replyId)).state, 'completed');
-  assert.ok(captured); assert.ok(captured.reservedTokens <= captured.maxReservedTokens);
+  assert.ok(captured);
   assert.equal(captured.calls, 4); assert.deepEqual(s.transport.sent, ['reservation survived']);
 });
 

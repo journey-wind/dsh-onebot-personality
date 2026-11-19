@@ -5,6 +5,7 @@
     "token": "",
     "expectedSelfId": "10000001"
   },
+  "budgets": { "newMessageWaitMs": 5000 },
   "persistence": { "directory": "", "privateDirectoryReady": false },
   "allow": { "groupIds": ["20000001"], "privateUserIds": ["30000001"] },
   "personalities": [

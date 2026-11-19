@@ -93,7 +93,7 @@ export class RuntimeSession {
   private rejectedEvents = 0;
   private readonly onExternalAbort = () => { void this.stop().catch(() => this.note('shutdown-failed')); };
 
-  constructor(private readonly repository: ControlRepository, llm: Pick<LlmRuntime, 'prepareCall'> & Partial<Pick<LlmRuntime, 'imageRequestPricing'>>,
+  constructor(private readonly repository: ControlRepository, llm: Pick<LlmRuntime, 'prepareCall'> & Partial<Pick<LlmRuntime, 'imageRequestTarget'>>,
     knowledge: PublicKnowledgeService, private readonly options: RuntimeSessionOptions) {
     if ((options.watchConfiguration !== undefined && typeof options.watchConfiguration !== 'function')
       || typeof options.availableDiskBytes !== 'function' || typeof options.resolveRoutes !== 'function') throw new RuntimeError('runtime-dependencies-unavailable');
@@ -139,11 +139,11 @@ export class RuntimeSession {
         this.ensureActive();
         return { ...guard, validateLive: () => this.live() && guard.validateLive?.() === true };
       } });
-    const admitCall = async (lease: TaskLease, tokens: number): Promise<void> => {
+    const admitCall = async (lease: TaskLease): Promise<void> => {
       this.ensureActive(); this.queue.guard(lease);
       const task = repository.read().tasks[lease.taskId]!;
       const snapshot = materializeSnapshot(repository.read().snapshots[task.snapshotId]);
-      this.quota.reserve('retain', snapshot.routes.retain.provider, tokens, 'retain', signal);
+      this.quota.reserve('retain', snapshot.routes.retain.provider, 'retain', signal);
     };
     this.derived = new DerivedManager(repository, this.queue, this.banks, caller,
       { signal, isLive, admitCall, ...(options.now ? { now: options.now } : {}) });
@@ -169,8 +169,8 @@ export class RuntimeSession {
           ctx.check(); attachmentLease!.assertLive();
         } }) },
       } } : {}),
-      ...(options.now ? { now: options.now } : {}), beforeCall: async (snapshot, stage, tokens) => {
-        this.ensureActive(); this.quota.reserve('online', snapshot.routes[stage].provider, tokens, stage, signal);
+      ...(options.now ? { now: options.now } : {}), beforeCall: async (snapshot, stage) => {
+        this.ensureActive(); this.quota.reserve('online', snapshot.routes[stage].provider, stage, signal);
       },
      ...(options.generateDshReply? { generateDshReply: options.generateDshReply }: {}),
     });
@@ -272,7 +272,8 @@ export class RuntimeSession {
         }
         return;
       }
-      const message = normalizeMessageEvent(event, { expectedSelfId: actual.selfId,
+      const receivedAt = this.now();
+      const message = normalizeMessageEvent(event, { expectedSelfId: actual.selfId, receivedAt,
         knownSecrets: config.onebot.token ? [config.onebot.token] : [], limits: {
           maxEventBytes: config.budgets.maxEventBytes, maxTextBytes: config.budgets.maxTextBytes, maxSegments: config.budgets.maxSegments } });
       if (!message) return;
@@ -288,7 +289,7 @@ export class RuntimeSession {
         candidateKey = message.idempotencyKey;
         reservation = this.imageCandidates.reserve(candidateKey, bodyHash, candidates, config.budgets.onlineDeadlineMs);
       }
-      const result = await this.ingress.accept(message, bodyHash, this.now());
+      const result = await this.ingress.accept(message, bodyHash, receivedAt);
       transferred = (result.status === 'accepted' && result.replyId !== undefined)
         || (result.status === 'duplicate' && this.repository.read().messages[message.idempotencyKey]?.bodyHash === bodyHash
           && Object.values(this.repository.read().replies).some(reply => reply.messageKey === message.idempotencyKey

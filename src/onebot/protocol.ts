@@ -5,7 +5,7 @@ export type ProtocolErrorCode =
   | 'INVALID_ID' | 'UNSAFE_ID_NUMBER' | 'INVALID_MESSAGE_ID' | 'MISSING_MESSAGE_ID'
   | 'INVALID_EVENT' | 'EVENT_TOO_LARGE' | 'BOT_ID_MISMATCH' | 'INVALID_MESSAGE_TYPE'
   | 'INVALID_TIME' | 'INVALID_SEGMENT' | 'INVALID_CQ' | 'TOO_MANY_SEGMENTS'
-  | 'TEXT_TOO_LARGE' | 'INVALID_TEXT' | 'INVALID_LIMIT' | 'INVALID_TRIGGER'
+  | 'TEXT_TOO_LARGE' | 'INVALID_TEXT' | 'INVALID_LIMIT'
   | 'SANITIZER_FAILED' | 'OUTGOING_OVERFLOW';
 
 /** Messages deliberately contain no supplied values, event bodies or authentication data. */
@@ -38,6 +38,8 @@ export const DEFAULT_INBOUND_LIMITS: Readonly<InboundLimits> = Object.freeze({
 });
 export interface NormalizeOptions extends SanitizationOptions {
   expectedSelfId: string | number;
+  /** Fixed host receipt timestamp for gateways that omit time, not for malformed values. */
+  receivedAt?: number;
   limits?: Partial<InboundLimits>;
 }
 export interface SegmentOptions extends SanitizationOptions {
@@ -76,7 +78,7 @@ export interface NormalizedMessage {
   readonly eventTimeMs: number;
   readonly author: MessageAuthor;
   readonly segments: readonly NormalizedSegment[];
-  /** Safe display/model text. Metadata placeholders are not eligible to trigger. */
+  /** Safe display/model text; nontext metadata is represented only by placeholders. */
   readonly text: string;
   readonly idempotencyKey: string;
   readonly sanitizedEvent: SanitizedEvent;
@@ -376,8 +378,11 @@ export function normalizeMessageEvent(input: unknown, options: NormalizeOptions)
     author = { kind: 'qq', qqId: userId! };
   }
   const messageId = protectedMessageId(event.message_id, options);
-  // Time is v11 UNIX seconds, not milliseconds. Bound conversion to JS Date's range.
-  if (typeof event.time !== 'number' || !Number.isSafeInteger(event.time) || event.time < 0 || event.time > 8_640_000_000_000) {
+  // v11 time is UNIX seconds. Substitute only an absent property, with one host receipt timestamp.
+  const receipt = options.receivedAt;
+  const time = !Object.hasOwn(event, 'time') && receipt !== undefined && Number.isSafeInteger(receipt) && receipt >= 0
+    ? Math.floor(receipt / 1000) : event.time;
+  if (typeof time !== 'number' || !Number.isSafeInteger(time) || time < 0 || time > 8_640_000_000_000) {
     fail('INVALID_TIME', 'The event requires an integer UNIX timestamp in seconds.');
   }
   const segments = normalizeSegments(event.message, { ...options, limits });
@@ -390,49 +395,17 @@ export function normalizeMessageEvent(input: unknown, options: NormalizeOptions)
   if (Buffer.byteLength(text, 'utf8') > limits.maxTextBytes) fail('TEXT_TOO_LARGE', 'The normalized message text exceeds its byte limit.');
   const sanitizedEvent: SanitizedEvent = {
     post_type: 'message', self_id: botId, message_type: conversationType,
-    message_id: messageId, time: event.time,
+    message_id: messageId, time,
     ...(conversationType === 'group' ? { group_id: conversationId } : {}),
     ...(anonymousId !== undefined ? { anonymous: { id: anonymousId } } : { user_id: userId! }),
     message: projectedSegments(segments),
   };
   return {
     botId, conversationType, conversationId, messageId,
-    eventTimeSeconds: event.time, eventTimeMs: event.time * 1000, author, segments, text,
+    eventTimeSeconds: time, eventTimeMs: time * 1000, author, segments, text,
     idempotencyKey: messageIdempotencyKey(botId, conversationType, conversationId, messageId),
     sanitizedEvent,
   };
-}
-
-export interface TriggerOptions {
-  botId: string | number;
-  name: string;
-  aliases?: readonly string[];
-  /** Names/aliases shorter than this are configuration errors, not universal triggers. Default 2. */
-  minAliasCodePoints?: number;
-}
-/** Deterministic case-sensitive inclusion in contiguous direct text, or an exact bot at. */
-export function matchesTrigger(message: Pick<NormalizedMessage, 'botId' | 'segments'>, options: TriggerOptions): boolean {
-  const botId = normalizeQQId(options.botId);
-  if (message.botId !== botId) fail('BOT_ID_MISMATCH', 'Trigger identity does not match the verified bot.');
-  const minimum = positiveLimit(options.minAliasCodePoints ?? 2);
-  const names = [options.name, ...(options.aliases ?? [])];
-  for (const name of names) {
-    if (typeof name !== 'string' || name.trim() !== name || /[\r\n\t]/.test(name) || [...name].length < minimum) {
-      fail('INVALID_TRIGGER', 'Trigger names must be nonempty, bounded by the minimum length and unpadded.');
-    }
-    assertUnicode(name);
-  }
-  let run = '';
-  for (const segment of message.segments) {
-    if (segment.type === 'text') {
-      run += segment.text;
-      if (names.some((name) => run.includes(name))) return true;
-    } else {
-      run = '';
-      if (segment.type === 'at' && segment.target === botId) return true;
-    }
-  }
-  return false;
 }
 
 export interface OutgoingLimits {

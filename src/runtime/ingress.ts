@@ -3,7 +3,7 @@ import { selectPersonality } from '../config.js';
 import type { Personality, PluginConfig } from '../config.js';
 import { createSnapshot, fingerprint } from '../llm/routes.js';
 import type { FiveRoutes } from '../llm/routes.js';
-import { matchesTrigger, normalizeMessageEvent } from '../onebot/protocol.js';
+import { normalizeMessageEvent } from '../onebot/protocol.js';
 import type { NormalizedMessage } from '../onebot/protocol.js';
 import { ControlRepository } from '../storage/repository.js';
 import type { ControlState, Provenance } from '../storage/model.js';
@@ -14,7 +14,7 @@ export interface VerifiedIdentity { readonly selfId: string; readonly connection
 export type IngressResult =
   | { status: 'ignored'; code: string }
   | { status: 'duplicate'; messageKey: string }
-  | { status: 'accepted'; messageKey: string; retainTaskId: string; replyId?: string };
+  | { status: 'accepted'; messageKey: string; retainTaskId: string; replyId: string };
 export interface IngressDependencies {
   readConfiguration: ConfigurationReader;
   readIdentity: () => VerifiedIdentity | undefined;
@@ -165,10 +165,7 @@ export class Ingress {
       const provenance: Provenance = { complete: true, sourceRefs: [{ sourceId, sourceEpoch: source.sourceEpoch }],
         messageKeys: [message.idempotencyKey], dependencyVersions: [] };
       const retainTaskId = `retain-${fingerprint(message.idempotencyKey)}`;
-      const triggered = message.conversationType === 'private' || matchesTrigger(safe, {
-        botId: message.botId, name: persona.name, aliases: persona.aliases,
-      });
-      const replyId = triggered ? randomUUID() : undefined;
+      const replyId = randomUUID();
       const result = await this.repository.transact<IngressResult>({
         kind: 'content', fence: this.repository.fence, botId: message.botId, personalityId: persona.id,
         provenance, newMessageKeys: [message.idempotencyKey], validateLive: isCurrent,
@@ -196,13 +193,13 @@ export class Ingress {
           leaseToken: 0, attemptCount: 0, attemptCalls: 0,
           checkpoint: {}, calls: 0, reservedTokens: 0, failureCodes: [],
         };
-        if (replyId) draft.replies[replyId] = {
+        draft.replies[replyId] = {
           replyId, messageKey: message.idempotencyKey, snapshotId: snapshot.id, bankKey,
           configRevision: observed.revision, authEpoch: draft.authEpoch, bindingRevision: draft.bindingRevision,
           provenance, deadlineAt: receivedAt + config.budgets.onlineDeadlineMs, state: 'pending',
           ...(config.vision.enabled && safe.segments.some(segment => segment.type === 'metadata' && segment.kind === 'image') ? { imageInput: true } : {}),
         };
-        return { status: 'accepted', messageKey: message.idempotencyKey, retainTaskId, ...(replyId ? { replyId } : {}) };
+        return { status: 'accepted', messageKey: message.idempotencyKey, retainTaskId, replyId };
       });
       this.pausedCode = undefined;
       return result;

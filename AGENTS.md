@@ -17,7 +17,7 @@
 
 ## 行为与数据边界
 
-- 保持默认禁用和显式允许列表语义。使用测试桩、loopback 网关和隔离的 `DSH_HOME` 做常规验证。当前 profile 的安装或启用、连接真实网关、发送 QQ 消息及调用真实模型或 embedding/rerank，分别按用户授权执行。凭据和真实聊天正文不得进入源码、示例、日志或测试夹具。
+- 保持默认禁用和显式允许列表语义。当前 profile 的安装或启用、连接真实网关、发送 QQ 消息及调用真实模型或 embedding/rerank，分别按用户授权执行。凭据和真实聊天正文不得进入源码、示例、日志或测试夹具。
 - 记忆读取和外部提交使用现有实时授权与来源闭包校验。正文写入走 content guard，撤权和遗忘先经持久删除日志阻断。知识库适配使用 `dsh-knowledge` 的公共 API。
 - 保持任务原始路由快照和累计预算。发送结果为 `unknown` 时禁止自动重发，只有确认成功的分段进入 experience。关闭时先停入口和后台任务并排空提交，再关闭存储并释放 owner。
 - 改在线回复或记忆管线时查 [docs/pipelines.md](docs/pipelines.md)，改启动、配置交接或停止时查 [docs/runtime-lifecycle.md](docs/runtime-lifecycle.md) 和 [docs/configuration-observations.md](docs/configuration-observations.md)，改存储或遗忘时查 [docs/owned-storage.md](docs/owned-storage.md) 和 [docs/bank-coordination.md](docs/bank-coordination.md)。

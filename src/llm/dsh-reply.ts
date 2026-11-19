@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent, AgentHandle, AgentSetup } from '@deepseek-ai/dsh-agent';
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, ImageBlock, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session/types';
 import { RUN_CODE_NAME } from '@deepseek-ai/dsh-tools';
 import type { } from '@deepseek-ai/dsh-session';
@@ -11,7 +11,7 @@ import type { } from '@deepseek-ai/dsh-session-persistence';
 import type { } from '@deepseek-ai/dsh-system-prompt';
 import type { } from '@deepseek-ai/dsh-workspace';
 import type { } from '@deepseek-ai/dsh-agent-preset-registry';
-import { abortable, estimateTextTokens, StageError, reportCallFailure } from './calls.js';
+import { abortable, estimateNativeImageTokens, estimateTextTokens, StageError, reportCallFailure } from './calls.js';
 import type { CallContext } from './calls.js';
 import { fingerprint } from './routes.js';
 import type { ReplyConversation } from './dsh-reply-identity.js';
@@ -170,7 +170,7 @@ async function openAgent(hostCtx: Context, ownerCtx: Context, context: CallConte
 }
 
 async function* guardedStream(turn: ActiveTurn, request: GenerateOptions,
-  next: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> {
+  next: () => AsyncIterable<StreamChunk>, llm: Pick<Context['llm'], 'imageRequestTarget'>): AsyncIterable<StreamChunk> {
   if (turn.streamInFlight || !turn.steps) fail(turn, 'dsh-unowned-request');
   turn.streamInFlight = true;
   try {
@@ -181,19 +181,24 @@ async function* guardedStream(turn: ActiveTurn, request: GenerateOptions,
       fail(turn, 'dsh-request-outside-snapshot');
     }
     await assertTurnLive(turn);
+    const images = request.messages.flatMap(message => 'content' in message
+      ? message.content.filter((block): block is ImageBlock => block.type === 'image' && !block.offloaded) : []);
+    let visualInput = 0;
+    try { visualInput = estimateNativeImageTokens(images, ref => llm.imageRequestTarget(route.provider, route.model, ref)); }
+    catch { fail(turn, 'image-input-invalid'); }
     const estimated = estimateTextTokens(JSON.stringify({
       system: request.system,
       messages: request.messages, tools: request.tools ?? []
-    })) + (call.imageTokenReserve ?? 0);
+    })) + visualInput;
     const actual = turn.agent.session.requestContext();
-    const tokens = estimated + route.maxOutputTokens;
     if (!actual || actual.provider !== route.provider || actual.model !== route.model
       || actual.contextWindow === undefined || estimated > call.snapshot.replyExecution.maxInputTokens
-      || tokens > actual.contextWindow) fail(turn, 'input-budget-or-context-unobservable');
-    call.budget.assertAvailable('reply', estimated, route.maxOutputTokens);
-    if (call.beforeDispatch) await abortable(call.beforeDispatch('reply', tokens), turn.signal);
+      || estimated + route.maxOutputTokens > actual.contextWindow) fail(turn, 'input-budget-or-context-unobservable');
+    call.budget.assertAvailable('reply');
+    if (call.beforeDispatch) await abortable(call.beforeDispatch('reply'), turn.signal);
     await assertTurnLive(turn);
-    call.budget.claim('reply', estimated, route.maxOutputTokens);
+    if (call.images?.length) call.assertImagesLive?.();
+    call.budget.claim('reply');
     const textBytes = new Map<number, number>();
     for await (const chunk of next()) {
       turn.signal.throwIfAborted();
@@ -546,7 +551,7 @@ function installReplyGuards(hostCtx: Context, active: Map<string, ActiveTurn>, h
     if (hostSignal.aborted) throw new StageError('reply', 'dsh-reply-host-stopped');
     const turn = active.get(id);
     if (!turn || turn.agent.id !== id) throw new StageError('reply', 'dsh-unowned-request');
-    return guardedStream(turn, request, next);
+    return guardedStream(turn, request, next, hostCtx.llm);
   });
 }
 const REPLY_HOST_SERVICES = ['llm', 'agents', 'agentLoop', 'sessions', 'sessionPersistence', 'workspaceRegistry', 'systemPrompt', 'tools'] as const;

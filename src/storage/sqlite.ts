@@ -7,6 +7,11 @@ import type { BigIntStats } from 'node:fs';
 import { isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { OwnerIdentity } from './repository.js';
+import { CONTROL_DOMAIN, MAX_CHAT_LIMIT } from './chat.js';
+import type { ChatMutation, ChatPersistence } from './chat.js';
+import { CHAT_SQL_SCHEMA, SqlChat } from './chat-sqlite.js';
+import { emptyControlState } from './model.js';
+import type { ControlState } from './model.js';
 
 export type OwnedStorageErrorCode = 'invalid-path' | 'unsafe-path' | 'invalid-descriptor' | 'already-open'
   | 'unknown-table' | 'invalid-key' | 'invalid-value' | 'global-not-declared'
@@ -200,7 +205,12 @@ export class OwnedSqliteBackend implements StorageBackend {
       if (!same(this.#identity, lstatSync(this.#root, { bigint: true }))) throw failure('unsafe-path');
     } catch { throw failure('unsafe-path'); }
   }
-  #open(input: KvUnitDescriptor): OwnedKvUnit {
+  /** The production control repository is the only consumer of this atomic owned extension. */
+  openChatControl(retention: number): ChatPersistence {
+    if (!Number.isSafeInteger(retention) || retention < 1 || retention > MAX_CHAT_LIMIT) throw failure('invalid-descriptor');
+    return this.#open({ name: CONTROL_DOMAIN, version: 2, tables: [], hasGlobal: true }, retention).chat(retention);
+  }
+  #open(input: KvUnitDescriptor, chatRetention?: number): OwnedUnit {
     let database: DatabaseSync | undefined;
     let openedPath: string | undefined;
     let materializing = false;
@@ -208,6 +218,9 @@ export class OwnedSqliteBackend implements StorageBackend {
       this.#assertActive();
       const spec = descriptor(input);
       if (this.#units.has(spec.name)) throw failure('already-open');
+      const chat = spec.name === CONTROL_DOMAIN && spec.version === 2;
+      if (chat && (chatRetention === undefined || !spec.hasGlobal || spec.tables.length !== 0)) throw failure('invalid-descriptor');
+      let legacy = false;
       const path = join(this.#root, `${spec.name}.sqlite`);
       if (OPEN_UNITS.has(path)) throw failure('already-open');
       let stat = exists(path);
@@ -242,8 +255,9 @@ export class OwnedSqliteBackend implements StorageBackend {
         const checks = database.prepare('PRAGMA quick_check').all();
         if (checks.length !== 1 || checks[0]?.quick_check !== 'ok') throw failure('malformed-medium');
         const schema = database.prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name").all();
-        if (schema.length !== 3 || schema.some(row => !(String(row.name) in SCHEMA)
-          || row.sql !== SCHEMA[row.name as keyof typeof SCHEMA])) throw failure('malformed-medium');
+        const expected = chat && schema.length !== Object.keys(SCHEMA).length ? { ...SCHEMA, ...CHAT_SQL_SCHEMA } : SCHEMA;
+        if (schema.length !== Object.keys(expected).length || schema.some(row => !Object.hasOwn(expected, String(row.name))
+          || row.sql !== expected[row.name as keyof typeof expected])) throw failure('malformed-medium');
         const rows = database.prepare('SELECT id, value FROM owned_meta').all();
         if (rows.length !== 1 || rows[0]?.id !== 1) throw failure('malformed-medium');
         const saved = decode(rows[0].value) as Record<string, unknown> | null;
@@ -252,7 +266,9 @@ export class OwnedSqliteBackend implements StorageBackend {
           || JSON.stringify(saved.tables) !== JSON.stringify(spec.tables)
           || saved.hasGlobal !== spec.hasGlobal || saved.layout !== 'single'
           || Object.keys(saved).sort().join(',') !== 'format,hasGlobal,layout,name,tables,version') throw failure('malformed-medium');
-        if (saved.version !== spec.version) throw failure('version-mismatch');
+        legacy = chat && expected === SCHEMA && saved.version === 1;
+        if (chat && expected === SCHEMA && !legacy) throw failure('malformed-medium');
+        if (saved.version !== spec.version && !legacy) throw failure('version-mismatch');
       }
       const mode = database.prepare('PRAGMA journal_mode = DELETE').get();
       if (mode?.journal_mode !== 'delete') throw failure('malformed-medium');
@@ -262,8 +278,11 @@ export class OwnedSqliteBackend implements StorageBackend {
       if (fresh) {
         materializing = true;
         database.exec('BEGIN IMMEDIATE');
-        for (const sql of Object.values(SCHEMA)) database.exec(sql);
+        for (const sql of Object.values(chat ? { ...SCHEMA, ...CHAT_SQL_SCHEMA } : SCHEMA)) database.exec(sql);
         database.prepare('INSERT INTO owned_meta(id, value) VALUES(1, ?)').run(JSON.stringify({ format: FORMAT, ...spec }));
+        if (chat) database.prepare('INSERT INTO owned_global(id, value) VALUES(1, ?)').run(encode({
+          ...emptyControlState(), chatTimeline: { highWater: 0, messages: {}, segments: {} },
+        }));
         assertPath();
         database.exec('COMMIT');
         // SQLite syncs its own files/journal; also persist a new directory entry on POSIX.
@@ -272,13 +291,14 @@ export class OwnedSqliteBackend implements StorageBackend {
           try { fsyncSync(fd); } finally { closeSync(fd); }
         }
       }
-      const unit = new OwnedUnit(database, spec, assertPath, () => {
+      const unit = new OwnedUnit(database, spec, legacy, assertPath, () => {
         if (this.#units.get(spec.name) === unit) {
           this.#units.delete(spec.name);
           OPEN_UNITS.delete(path);
         }
       }, () => { try { return this.#owner.isHeld(); } catch { return false; } });
-      unit.read(); // Reject corrupt JSON, unknown tables and undeclared global before publishing.
+      const initial = unit.read(); // Reject corrupt JSON, unknown tables and undeclared global before publishing.
+      if (chat && initial.global === null) throw failure('malformed-medium');
       this.#units.set(spec.name, unit);
       OPEN_UNITS.add(path);
       database = undefined;
@@ -324,6 +344,7 @@ class OwnedUnit implements OwnedKvUnit {
   constructor(
     database: DatabaseSync,
     private readonly spec: Descriptor,
+    private legacy: boolean,
     private readonly assertPath: () => void,
     private readonly released: () => void,
     private readonly ownerHeld: () => boolean,
@@ -394,11 +415,55 @@ class OwnedUnit implements OwnedKvUnit {
       for (const key of copy) statement.run(table, key);
     });
   }
+  chat(retention: number): ChatPersistence {
+    const storage = new SqlChat(this.#database, retention);
+    const unit = this;
+    const read = <T>(fn: () => T): T => {
+      this.#active();
+      try { return fn(); }
+      catch (error) { this.#unknown = true; throw known(error) ? error : failure('malformed-medium'); }
+    };
+    function* iterate<T>(rows: () => Iterable<T>): Iterable<T> {
+      const iterator = rows()[Symbol.iterator]();
+      try {
+        while (true) {
+          const step = read(() => iterator.next());
+          if (step.done) break;
+          yield step.value;
+        }
+      } finally { iterator.return?.(); }
+    }
+    return {
+      get legacy() { return unit.legacy; },
+      get: () => this.read().global,
+      commit: (state: ControlState, mutation: ChatMutation) => {
+        const json = encode(state);
+        this.#write(() => {
+          if (this.legacy) {
+            for (const sql of Object.values(CHAT_SQL_SCHEMA)) this.#database.exec(sql);
+            this.#database.prepare('UPDATE owned_meta SET value = ? WHERE id = 1').run(JSON.stringify({ format: FORMAT, ...this.spec }));
+          }
+          storage.apply(mutation);
+          this.#setGlobal(json);
+        });
+        this.legacy = false;
+      },
+      staged: validate => iterate(() => storage.staged(validate)),
+      allMetadata: () => iterate(() => storage.allMetadata()),
+      metadata: query => iterate(() => storage.metadata(query)),
+      byId: (id, scope) => read(() => storage.byId(id, scope)),
+      body: id => read(() => storage.body(id)),
+      close: () => this.close(),
+    };
+  }
+  #setGlobal(json: string): void {
+    this.#database.prepare('INSERT INTO owned_global(id, value) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(json);
+  }
   async setGlobal(value: unknown): Promise<void> {
     this.#active();
     if (!this.spec.hasGlobal) throw failure('global-not-declared');
     const json = encode(value);
-    this.#write(() => this.#database.prepare('INSERT INTO owned_global(id, value) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(json));
+    this.#write(() => this.#setGlobal(json));
   }
   async close(): Promise<void> {
     this.ownerHeld(); // Cleanup is intentionally allowed even if this is false.

@@ -84,6 +84,20 @@ test('long Unicode output is complete, ordered and freshly authorized per segmen
   assert.ok(s.transport.submitted.every(send => !s.transport.prepared.slice(0, s.segments().length).includes(send)));
 });
 
+test('a stricter group deadline blocks later segments but preserves the first confirmation', async () => {
+  const s = await setup({ budgets: { sendCodePoints: 4 } });
+  await s.outbox.prepare(s.replyId, 'one two three', s.provenance);
+  const deadline = s.fixture.now + 10;
+  s.transport.onSubmit = async () => {
+    s.fixture.advance(10);
+    return { state: 'succeeded', messageId: 'confirmed-first' };
+  };
+  const result = await s.outbox.send(s.replyId, deadline);
+  assert.equal(result.state, 'partial');
+  assert.equal(s.transport.submitted.length, 1);
+  assert.equal(s.experience().length, 1);
+});
+
 test('CQ-looking output is literal text, never parsed as an action', async () => {
   const s = await setup();
   const text = '[CQ:at,qq=all][CQ:image,file=https://example.invalid/payload] &amp;';

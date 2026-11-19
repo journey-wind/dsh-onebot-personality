@@ -14,7 +14,7 @@
 - expectedSelfId：必须是实际机器人账号，不能根据收到的陌生事件猜测。身份不符时停止，不切换账号。
 - allow：显式群/私聊用户允许列表。外部事件先核验身份与允许列表，再使用正文；空允许列表不会自动开放全部来源。
 - personalities：使用稳定ID；改ID不搬移历史。默认source-restricted。fully-shared必须显式确认私聊内容可能用于群回复，不能借改人格/昵称绕过权限。
-- bindings：只影响新消息所属人格；不重分配旧消息。群内普通文本提及当前人格/别名或准确at当前机器人触发；其他允许消息只排retain。
+- bindings：只影响新消息所属人格；不重分配旧消息。允许范围内的每条正常入站消息均创建 retain 和回复任务，不要求提及人格名称、别名或 @ 机器人；名称和 aliases 不再参与触发判断。
 - models：router/recall/reflect/retain/reply独立。显式路由必须成对填写已注册provider与model；人格可逐槽继承或覆盖。空effort采用该路由默认值，不把旧模型effort强行带到新模型。不能填写任意API endpoint或密钥。
 - persistence.directory：独立可信本地绝对目录，不使用SnowLuma目录、会话cwd或共享宿主数据库。privateDirectoryReady是部署者完成外部权限检查的声明，不能代替Windows owner-only DACL验证。不要给不可信用户改父目录/创建junction的权限。
 - budgets：在线/后台独立预算与容量，目录低磁盘/队列满会明确阻断；数字不是吞吐承诺。大库全枚举仍可能耗时。
