@@ -27,7 +27,7 @@ function commitWhen(cell: Awaited<ReturnType<typeof runtimeFixture>>['control'],
   return done.promise.then(() => repository.barrier.run(async () => {}));
 }
 async function fixture() {
-  const runtime = await runtimeFixture(); await runtime.admit();
+  const runtime = await runtimeFixture(); await runtime.admitLegacy();
   const queue = new RetainTaskQueue(runtime.repository, { now: () => runtime.now });
   const lease = await queue.claimNext(); assert.ok(lease);
   const guard = queue.guard(lease); const task = runtime.repository.read().tasks[lease.taskId]!;

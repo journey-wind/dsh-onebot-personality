@@ -27,8 +27,8 @@ function provenance(f: Fixture, messageKey: string): Provenance {
 }
 interface MemoryInput {
   id: string; body: string; messageKey?: string; version?: number; kind?: MemoryVersion['kind'];
-  entities?: string[]; eventStart?: number; eventEnd?: number; provenance?: Provenance;
-  fact?: MemoryVersion['fact']; evidence?: MemoryVersion['evidence']; referenceOnly?: boolean;
+  entities?: string[]; eventStart?: number; eventEnd?: number; opinionAt?: number; provenance?: Provenance;
+  referenceOnly?: boolean; updatedAt?: number;
 }
 async function setup(input: Record<string, unknown> = {}) {
   const f = await runtimeFixture(input);
@@ -53,7 +53,15 @@ async function setup(input: Record<string, unknown> = {}) {
   async function add(inputs: MemoryInput[]): Promise<MemoryVersion[]> {
     const memories: MemoryVersion[] = inputs.map(input => {
       const sourceMessage = f.repository.read().messages[input.messageKey ?? messageKey]!;
-      const p = input.provenance ?? provenance(f, sourceMessage.key);
+      const kind = input.kind ?? 'opinion';
+      const base = input.provenance ?? provenance(f, sourceMessage.key);
+      const eventRefs = kind === 'opinion' ? [{ memoryId: 'fixture-event', version: 1 }] : [];
+      const anchor = provenance(f, messageKey);
+      const p = kind === 'opinion' ? { ...base,
+        sourceRefs: base.sourceRefs.some(ref => ref.sourceId === anchor.sourceRefs[0]!.sourceId) ? base.sourceRefs : [...base.sourceRefs, ...anchor.sourceRefs],
+        messageKeys: base.messageKeys.includes(messageKey) ? base.messageKeys : [...base.messageKeys, messageKey],
+        dependencyVersions: [...base.dependencyVersions.filter(dep => dep.memoryId !== 'fixture-event'), ...eventRefs],
+      } : base;
       const version = input.version ?? 1;
       const encoded = encodePluginDocument({ memoryId: input.id, version, writeIntentId: `intent-${input.id}-${version}`,
         text: input.body, provenance: p });
@@ -61,12 +69,12 @@ async function setup(input: Record<string, unknown> = {}) {
       service.docs.set(docId, { id: docId, baseId: bank.baseId, title: encoded.title, sourceType: 'text',
         rawText: encoded.content, charCount: encoded.content.length, chunkCount: 0, createdAt: f.now });
       return { memoryId: input.id, version, botId: sourceMessage.botId, personalityId: sourceMessage.personalityId,
-        bankKey, kind: input.kind ?? 'world', provenance: p, contentHash: encoded.hash, writeIntentId: encoded.header.writeIntentId,
+        bankKey, kind, provenance: p, contentHash: encoded.hash, writeIntentId: encoded.header.writeIntentId,
         state: 'active', vectorState: 'not_requested', docId, text: encoded.text, active: true, tombstoned: false,
         stale: false, freshness: 'fresh', createdAt: f.now, entities: input.entities ?? [],
-        ...(input.fact === undefined ? {} : { fact: input.fact }),
-        ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+        ...(kind === 'opinion' ? { opinion: { text: encoded.text, opinionAt: input.opinionAt ?? f.now, eventRefs } } : {}),
         ...(input.referenceOnly === undefined ? {} : { referenceOnly: input.referenceOnly }),
+        ...(input.updatedAt === undefined ? {} : { updatedAt: input.updatedAt }),
         ...(input.eventStart === undefined ? {} : { eventStart: input.eventStart }),
         ...(input.eventEnd === undefined ? {} : { eventEnd: input.eventEnd }) };
     });
@@ -91,6 +99,7 @@ async function setup(input: Record<string, unknown> = {}) {
     service.calls.length = 0;
     return memories;
   }
+  await add([{ id: 'fixture-event', kind: 'event', body: 'fixture anchor event' }]);
   service.calls.length = 0;
   return { f, messageKey, bank, service, adapter, policy, engineFor, add };
 }
@@ -99,17 +108,10 @@ test('fixed historical fact dependencies remain authorized but are not directly 
   const s = await setup(); const p = provenance(s.f, s.messageKey);
   await s.add([{ id: 'old-fixed', body: 'old historical tea', referenceOnly: true }]);
   const refs = { ...p, dependencyVersions: [{ memoryId: 'old-fixed', version: 1 }] };
-  const fact = { content: '用户今天报告喜欢茶', quote: 'today tea', confidence: 'reported' as const, inferred: true,
-    timeliness: 'permanent-effect' as const, support: [{ evidenceId: null, quote: 'today tea' }], opposition: [],
-    eventTime: { expression: '', precision: 'unknown' as const, ambiguous: true }, entities: [], relations: [] };
-  await s.add([{ id: 'current-head', body: 'current tea', provenance: refs, fact,
-    evidence: [{ evidenceId: 'old-fixed', recordId: 'fixed', factRef: { memoryId: 'old-fixed', version: 1 },
-      quote: '完整旧事实summary', author: 'qq:200', family: 'world', observedAt: s.f.now, timeSource: 'message',
-      timeZone: 'Asia/Shanghai', entityScope: 'fixed', qqIds: ['200'], provenance: p }] }]);
+  await s.add([{ id: 'current-head', body: 'current tea', provenance: refs }]);
   const result = await s.engineFor().retrieve(s.messageKey, { queries: ['tea'] });
   assert.deepEqual(result.evidence.map(e => e.memoryId), ['current-head']);
-  assert.equal(result.evidence[0]!.timeliness, 'permanent-effect'); assert.equal(result.evidence[0]!.inferred, true);
-  assert.deepEqual(result.evidence[0]!.factReferences, [{ memoryId: 'old-fixed', version: 1, summary: '完整旧事实summary' }]);
+  assert.equal(result.evidence[0]!.text, 'current tea');
   assert.ok(result.provenance!.dependencyVersions.some(d => d.memoryId === 'old-fixed' && d.version === 1));
 });
 
@@ -127,8 +129,8 @@ test('private bodies, entities and time metadata are never consulted by local la
   const privateKey = await admit(s.f, { message_type: 'private', message_id: 'private-secret' });
   await s.add([
     ...Array.from({ length: 101 }, (_, index) => ({ id: `public-${String(index).padStart(3, '0')}`, body: 'public unrelated' })),
-    { id: 'public-match', body: 'PUBLIC needle', entities: ['public-seed'] },
-    { id: 'private-secret', messageKey: privateKey, body: 'PRIVATE_SECRET needle needle', entities: ['public-seed', 'SECRET_EDGE'], eventStart: 0, eventEnd: 10 },
+    { id: 'public-match', body: 'PUBLIC needle', entities: ['public-seed'], opinionAt: 5 },
+    { id: 'private-secret', messageKey: privateKey, body: 'PRIVATE_SECRET needle needle', entities: ['public-seed', 'SECRET_EDGE'], opinionAt: 5 },
   ]);
   const originalRead = s.f.repository.read.bind(s.f.repository);
   const state = originalRead();
@@ -154,45 +156,44 @@ test('private bodies, entities and time metadata are never consulted by local la
   assert.deepEqual(result.evidence.map(item => item.memoryId), ['public-match']);
   assert.ok(!JSON.stringify(result).includes('PRIVATE_SECRET'));
   assert.ok(!s.service.calls.includes('read:doc-private-secret-1'));
-  assert.deepEqual(result.evidence[0]!.lanes, ['lexical']);
+  assert.deepEqual(result.evidence[0]!.lanes, ['lexical', 'time']);
 });
 
 test('full authorized corpus over 100 finds an older target outside arbitrary first-100', async () => {
   const s = await setup();
   await s.add([
     ...Array.from({ length: 125 }, (_, index) => ({ id: `a-${String(index).padStart(3, '0')}`, body: 'ordinary recent unrelated text' })),
-    { id: 'z-older-target', body: 'uniqueolderneedle original raw conversation', kind: 'raw' },
+    { id: 'z-older-target', body: 'uniqueolderneedle original opinion' },
   ]);
   const result = await s.engineFor().retrieve(s.messageKey, { queries: ['uniqueolderneedle'] });
   assert.deepEqual(result.evidence.map(item => item.memoryId), ['z-older-target']);
-  assert.equal(result.evidence[0]!.kind, 'raw');
+  assert.equal(result.evidence[0]!.kind, 'opinion');
   assert.deepEqual(s.service.calls.filter(call => call.startsWith('read:')), ['read:doc-z-older-target-1']);
-  assert.deepEqual(result.provenance!.dependencyVersions, [{ memoryId: 'z-older-target', version: 1 }],
+  assert.deepEqual(result.provenance!.dependencyVersions, [{ memoryId: 'fixture-event', version: 1 }, { memoryId: 'z-older-target', version: 1 }],
     'authorized local ranking bodies must NOT inflate model-input provenance');
 });
 
-test('raw evidence is usable without facts; no empty-query lexical filter drops graph/time-only evidence', async () => {
+test('opinions need no keyword match for exact entity or opinion-time matches; unrelated hops are excluded', async () => {
   const s = await setup();
   await s.add([
-    { id: 'raw', body: 'casual ORIGINAL chatter with no extracted facts', kind: 'raw', entities: ['seed', 'bridge'] },
-    { id: 'hop-only', body: 'NO LEXICAL MATCH indirect authorized record', entities: ['bridge'] },
-    { id: 'time-only', body: 'historical event with no lexical overlap', eventStart: -200, eventEnd: -100 },
-    { id: 'unknown-time', body: 'unknown event time, written now' },
+    { id: 'entity-only', body: 'casual opinion', entities: ['seed', 'bridge'] },
+    { id: 'hop-only', body: 'indirect entity', entities: ['bridge'] },
+    { id: 'time-only', body: 'historical opinion', opinionAt: -150 },
+    { id: 'unknown-time', body: 'event time does not count', eventStart: -150 },
   ]);
-  const result = await s.engineFor().retrieve(s.messageKey,
-    { queries: ['nonexistentquery'], entities: ['seed'], timeRange: { start: -200, end: -100 } });
-  assert.deepEqual(new Set(result.evidence.map(item => item.memoryId)), new Set(['raw', 'hop-only', 'time-only']));
-  assert.deepEqual(result.evidence.find(item => item.memoryId === 'raw')!.lanes, ['entity']);
-  assert.deepEqual(result.evidence.find(item => item.memoryId === 'time-only')!.lanes, ['time']);
-  assert.ok(result.evidence.every(item => item.memoryId !== 'unknown-time'));
+  const engine = s.engineFor();
+  const byEntity = await engine.retrieve(s.messageKey, { queries: ['nonexistentquery'], entities: ['seed'] });
+  assert.deepEqual(byEntity.evidence.map(item => [item.memoryId, item.lanes]), [['entity-only', ['entity']]]);
+  const byTime = await engine.retrieve(s.messageKey, { queries: ['nonexistentquery'], timeRange: { start: -200, end: -100 } });
+  assert.deepEqual(byTime.evidence.map(item => [item.memoryId, item.lanes]), [['time-only', ['time']]]);
 });
 
 test('independent lexical/entity/time RRF lanes each vote once and repeated queries never duplicate a memory', async () => {
   const s = await setup();
   await s.add([
-    { id: 'all-lanes', body: 'needle', entities: ['seed'], eventStart: 0, eventEnd: 10 },
-    { id: 'lexical-only', body: 'needle needle needle' },
-    { id: 'entity-only', body: 'unrelated', entities: ['seed'] },
+    { id: 'all-lanes', body: 'needle', entities: ['seed'], opinionAt: 0 },
+    { id: 'lexical-only', body: 'needle needle needle', opinionAt: 10 },
+    { id: 'entity-only', body: 'unrelated', entities: ['seed'], opinionAt: 5 },
   ]);
   const one = await s.engineFor().retrieve(s.messageKey, { queries: ['needle'], entities: ['seed'], timeRange: { start: 0, end: 10 } });
   const repeated = await s.engineFor().retrieve(s.messageKey, { queries: ['needle', 'needle', 'needle'], entities: ['seed'], timeRange: { start: 0, end: 10 } });
@@ -203,21 +204,42 @@ test('independent lexical/entity/time RRF lanes each vote once and repeated quer
   assert.equal(new Set(one.evidence.map(item => `${item.memoryId}:${item.version}`)).size, one.evidence.length);
 });
 
-test('a large pool remains capped at 100, and entity cooccurrence is confined to authorized records', async () => {
+test('opinionAt drives relevance recency and date filtering, never updatedAt', async () => {
+  const s = await setup();
+  const recent = s.f.now - 1000;
+  const older = recent - 90 * 86_400_000;
+  await s.add([
+    { id: 'a-old-edited-now', body: 'release', opinionAt: older, updatedAt: s.f.now },
+    { id: 'z-recent', body: 'release', opinionAt: recent, updatedAt: recent },
+    { id: 'out-of-range', body: 'release release release', opinionAt: older - 1000, updatedAt: recent },
+    { id: 'unrelated-current', body: 'different subject', opinionAt: s.f.now, updatedAt: s.f.now },
+  ]);
+  const engine = s.engineFor();
+  const unfiltered = await engine.retrieve(s.messageKey, { queries: ['release'] });
+  const order = unfiltered.evidence.map(item => item.memoryId);
+  assert.deepEqual(new Set(order), new Set(['out-of-range', 'z-recent', 'a-old-edited-now']));
+  assert.ok(order.indexOf('z-recent') < order.indexOf('a-old-edited-now'), 'equal lexical match favors opinionAt over updatedAt');
+  s.service.calls.length = 0;
+  const filtered = await engine.retrieve(s.messageKey, { queries: ['release'], timeRange: { start: recent, end: recent } });
+  assert.deepEqual(filtered.evidence.map(item => [item.memoryId, item.opinionAt]), [['z-recent', recent]]);
+  assert.deepEqual(s.service.calls.filter(call => call.startsWith('read:')), ['read:doc-z-recent-1']);
+});
+
+test('a large corpus yields at most five ranked opinions', async () => {
   const s = await setup();
   await s.add(Array.from({ length: 130 }, (_, index) => ({ id: `m-${String(index).padStart(3, '0')}`,
     body: 'needle', entities: ['seed', `edge-${index}`] })));
   const result = await s.engineFor().retrieve(s.messageKey, { queries: ['needle'], entities: ['seed'] });
-  assert.equal(result.candidateCount, 100);
-  assert.ok(s.service.calls.filter(call => call.startsWith('read:')).length <= 100);
-  assert.ok(result.evidence.length <= 100);
+  assert.equal(result.candidateCount, 5);
+  assert.equal(s.service.calls.filter(call => call.startsWith('read:')).length, 5);
+  assert.ok(result.evidence.length <= 5);
   assert.ok(result.estimatedTokens <= result.tokenBudget);
 });
 
 test('evidence budget includes metadata, union provenance and explicit exact quote windows', async () => {
   const s = await setup();
-  const body = 'long prefix '.repeat(5000) + 'needle EXACT QUOTE suffix';
-  await s.add([{ id: 'long-raw', body, kind: 'raw' }]);
+  const body = 'long prefix '.repeat(200) + 'needle EXACT QUOTE suffix';
+  await s.add([{ id: 'long-opinion', body }]);
   const before = s.f.repository.read().messages[s.messageKey]!.text;
   const result = await s.engineFor().retrieve(s.messageKey, { queries: ['needle'] });
   assert.equal(result.evidence.length, 1);
@@ -230,7 +252,7 @@ test('evidence budget includes metadata, union provenance and explicit exact quo
   assert.equal(result.estimatedTokens, Buffer.byteLength(JSON.stringify(payload), 'utf8'));
   assert.ok(result.estimatedTokens <= 4096);
   assert.equal(s.f.repository.read().messages[s.messageKey]!.text, before, 'current input is never truncated or even consumed by engine');
-  assert.deepEqual(result.provenance!.dependencyVersions, [{ memoryId: 'long-raw', version: 1 }]);
+  assert.deepEqual(result.provenance!.dependencyVersions, [{ memoryId: 'fixture-event', version: 1 }, { memoryId: 'long-opinion', version: 1 }]);
 });
 
 test('metadata that cannot fit is rejected as a whole, not silently removed from evidence', async () => {
@@ -267,13 +289,13 @@ test('every selected input includes its own version and full transitive dependen
   const result = await s.engineFor().retrieve(s.messageKey, { queries: ['selectedneedle'] });
   assert.deepEqual(result.evidence.map(item => item.memoryId), ['selected']);
   assert.deepEqual(result.provenance!.dependencyVersions, [
-    { memoryId: 'middle', version: 1 }, { memoryId: 'root', version: 1 }, { memoryId: 'selected', version: 1 },
+    { memoryId: 'fixture-event', version: 1 }, { memoryId: 'middle', version: 1 }, { memoryId: 'root', version: 1 }, { memoryId: 'selected', version: 1 },
   ]);
 });
 
 test('fabricated IDs/quotes, cross-ID quotes and unknown citation properties reject', async () => {
   const s = await setup();
-  await s.add([{ id: 'raw', body: 'needle actual original quote', kind: 'raw' }]);
+  await s.add([{ id: 'opinion', body: 'needle actual original quote' }]);
   const result = await s.engineFor().retrieve(s.messageKey, { queries: ['needle'] });
   const id = result.evidence[0]!.evidenceId;
   assert.deepEqual(validateCitations({ evidenceIds: [id], quotes: [{ evidenceId: id, quote: 'actual original' }] }, result.evidence),
@@ -318,10 +340,14 @@ test('schema boundary normalizes explicit undefined optional plan fields, but re
 test('local corpus hash mismatch fails closed, rather than returning unverified index text', async () => {
   const s = await setup();
   await s.add(Array.from({ length: 101 }, (_, index) => ({ id: `m-${index}`, body: 'needle' })));
-  await s.f.repository.transact({ kind: 'content', fence: s.f.repository.fence, botId: '100',
-    personalityId: s.f.personality().id, provenance: provenance(s.f, s.messageKey) }, draft => {
-    draft.memories[memoryVersionKey('m-0', 1)]!.text = 'tampered secret content';
-  });
+  // Simulate corrupt read data without weakening immutable repository writes.
+  const originalRead = s.f.repository.read.bind(s.f.repository);
+  const state = originalRead();
+  const id = memoryVersionKey('m-0', 1);
+  const memory = state.memories[id]!;
+  const corrupted = { ...state, memories: { ...state.memories,
+    [id]: { ...memory, opinion: { ...memory.opinion!, text: 'tampered secret content' } } } };
+  s.f.repository.read = () => { originalRead(); return corrupted; };
   await assert.rejects(s.engineFor().retrieve(s.messageKey, { queries: ['needle'] }), /recall-local-index-integrity/);
   assert.deepEqual(s.service.calls, []);
 });

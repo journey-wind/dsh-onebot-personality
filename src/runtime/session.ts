@@ -11,7 +11,7 @@ import type { PublicKnowledgeService } from '../memory/knowledge.js';
 import { RecallEngine } from '../memory/recall.js';
 import { RetainWorker } from '../memory/retain.js';
 import { OneBotClient } from '../onebot/client.js';
-import type { OneBotClientOptions, ReadyIdentity } from '../onebot/client.js';
+import type { FirstIdentityResult, OneBotClientOptions, ReadyIdentity } from '../onebot/client.js';
 import { extractImageCandidates, normalizeMessageEvent, normalizeQQId } from '../onebot/protocol.js';
 import { LivePolicy } from '../policy/live.js';
 import type { ForgetTarget } from '../storage/model.js';
@@ -26,6 +26,7 @@ import type { IngressDependencies } from './ingress.js';
 import { MaintenanceRunner } from './maintenance.js';
 import { OnlinePipeline } from './online.js';
 import { Outbox } from './outbox.js';
+import { isOpenRound, isOnlineReply } from './round-seal.js';
 import { ProviderQuota } from './quota.js';
 import { materializeSnapshot } from './snapshots.js';
 import { RetainTaskQueue } from './tasks.js';
@@ -86,6 +87,8 @@ export class RuntimeSession {
   private readonly ingress: Ingress;
   private readonly loop: WorkerLoop;
   private readonly topicIndex: PendingTopicIndex | undefined;
+  private readonly coldRounds = new Set<string>();
+  private firstIdentity: FirstIdentityResult = { state: 'pending' };
   private clearMessageCache: (() => void) | undefined;
   private stopPromise: Promise<void> | undefined;
   private unwatch: (() => void) | undefined;
@@ -133,22 +136,30 @@ export class RuntimeSession {
       ...(options.now ? { now: options.now } : {}), ...(options.schedule ? { schedule: options.schedule } : {}) });
     this.policy = new LivePolicy(repository, { readConfiguration, onebot: this.transport, ...(options.now ? { now: options.now } : {}) });
     this.outbox = new Outbox(repository, this.transport, { readConfiguration, ...(options.now ? { now: options.now } : {}),
+      coldRoundIdentity: replyId => this.coldRoundIdentity(replyId),
       authorizeReply: async (reply, force) => {
         this.ensureActive();
         const guard = await this.policy.authorizeReply(reply, force);
         this.ensureActive();
         return { ...guard, validateLive: () => this.live() && guard.validateLive?.() === true };
+      }, authorizeRoundRetain: async reply => {
+        this.ensureActive();
+        const guard = await this.policy.authorizeRoundRetain(reply);
+        this.ensureActive();
+        return { ...guard, validateLive: () => this.live() && guard.validateLive?.() === true };
       } });
-    const admitCall = async (lease: TaskLease): Promise<void> => {
+    const admitCall = async (lease: TaskLease, stage: 'retain' | 'reflect' = 'retain'): Promise<void> => {
       this.ensureActive(); this.queue.guard(lease);
       const task = repository.read().tasks[lease.taskId]!;
       const snapshot = materializeSnapshot(repository.read().snapshots[task.snapshotId]);
-      this.quota.reserve('retain', snapshot.routes.retain.provider, 'retain', signal);
+      this.quota.reserve('retain', snapshot.routes[stage].provider, stage, signal);
     };
     this.derived = new DerivedManager(repository, this.queue, this.banks, caller,
       { signal, isLive, admitCall, ...(options.now ? { now: options.now } : {}) });
     const retain = new RetainWorker(repository, this.queue, this.banks, caller,
-      { signal, isLive, admitCall, derived: this.derived, ...(options.now ? { now: options.now } : {}) });
+      { signal, isLive, admitCall, derived: this.derived,
+        authorizeRetainInputs: (reply, provenance) => this.policy.authorizeRetainInputs(reply, provenance),
+        ...(options.now ? { now: options.now } : {}) });
     const recall = new RecallEngine(repository, adapter, this.policy, { readConfiguration, ...(options.now ? { now: options.now } : {}) });
     const processor = attachments ? (options.createImageProcessor?.(attachments) ?? new CurrentMessageImages(attachments)) : undefined;
     this.topicIndex = typeof knowledge.search === 'function'
@@ -182,8 +193,24 @@ export class RuntimeSession {
     this.loop = new WorkerLoop(repository, this.queue, online, retain, this.derived, maintenance, { signal, readConfiguration,
       ...(options.reportError ? { reportError: options.reportError } : {}),
       ...(this.topicIndex ? { cleanupTopics: () => this.topicIndex!.cleanup() } : {}),
+      sealRounds: limit => this.outbox.sealDue(limit),
       stopOwnedWork: () => { this.fence(); void this.stop().catch(() => this.note('shutdown-failed')); }, ...(options.now ? { now: options.now } : {}),
       ...(options.schedule ? { schedule: options.schedule } : {}) });
+  }
+  private coldRoundIdentity(replyId: string): 'waiting' | 'failed' | 'ready' | undefined {
+    if (!this.coldRounds.has(replyId)) return undefined;
+    if (this.firstIdentity.state === 'pending') {
+      const status = this.transport.getStatus();
+      const identity = this.transport.identity;
+      // Native transport preserves the actual first result even if a reconnect completes
+      // between worker ticks. Injected transports without the optional field use status.
+      this.firstIdentity = status.firstIdentity ?? (identity
+        ? { state: 'verified', connectionEpoch: identity.connectionEpoch }
+        : (status.state === 'connecting' || status.state === 'authenticating') ? { state: 'pending' } : { state: 'failed' });
+    }
+    if (this.firstIdentity.state === 'pending') return 'waiting';
+    if (this.firstIdentity.state === 'failed' || this.transport.identity?.connectionEpoch !== this.firstIdentity.connectionEpoch) return 'failed';
+    return 'ready';
   }
   private now(): number { return (this.options.now ?? Date.now)(); }
   private note(code: string): void {
@@ -251,6 +278,9 @@ export class RuntimeSession {
       if (!this.live()) throw new RuntimeError('runtime-currentness-invalid');
       if (!this.initial.config.onebot.enabled) { this.phase = 'disabled'; return; }
       if (this.initial.config.vision.enabled) this.options.attachmentLease?.assertLive();
+      for (const reply of Object.values(this.repository.read().replies)) {
+        if (isOpenRound(reply) && !isOnlineReply(reply)) this.coldRounds.add(reply.replyId);
+      }
       this.phase = 'running'; this.ensureActive(); this.transport.start(); this.loop.start(); this.root.signal.throwIfAborted();
     } catch {
       this.note('startup-failed'); await this.stop(); throw new RuntimeError('runtime-startup-failed');

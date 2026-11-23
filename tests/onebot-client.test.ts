@@ -123,6 +123,22 @@ test('disabled is inert; start is idempotent; disposal is terminal', () => {
   assert.equal(h.clock.timers.size, 0);
 });
 
+test('the first identity outcome remains failed after a timed-out login reconnects successfully', () => {
+  const h = harness();
+  h.client.start();
+  assert.deepEqual(h.client.getStatus().firstIdentity, { state: 'pending' });
+  h.sockets[0]!.open();
+  assert.deepEqual(h.client.getStatus().firstIdentity, { state: 'pending' });
+  h.clock.advance(50);
+  assert.deepEqual(h.client.getStatus().firstIdentity, { state: 'failed' });
+  h.clock.advance(10);
+  const retry = h.sockets[1]!;
+  retry.open(); retry.reply(0, { user_id: '10001' });
+  assert.equal(h.client.getStatus().state, 'ready');
+  assert.deepEqual(h.client.getStatus().firstIdentity, { state: 'failed' });
+  h.client.dispose();
+});
+
 test('forward WS sends Bearer header only, uses bounded verified TLS options, and authenticates before events', () => {
   const h = harness();
   h.client.start(); h.client.start();

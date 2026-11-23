@@ -4,8 +4,10 @@ import type { GenerateOptions, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-
 import { StageCaller } from '../src/llm/calls.js';
 import type { CallBudget, CallContext, SchemaParser } from '../src/llm/calls.js';
 import type { Stage } from '../src/config.js';
-import { BankCoordinator, memoryIdFor } from '../src/memory/banks.js';
-import { KnowledgeAdapter } from '../src/memory/knowledge.js';
+import { memoryIdFor } from '../src/memory/banks.js';
+import { encodePluginDocument, KnowledgeAdapter } from '../src/memory/knowledge.js';
+import { memoryVersionKey } from '../src/storage/model.js';
+import type { MemoryVersion } from '../src/storage/model.js';
 import { RecallEngine, RecallError } from '../src/memory/recall.js';
 import { LivePolicy } from '../src/policy/live.js';
 import { Outbox } from '../src/runtime/outbox.js';
@@ -15,10 +17,9 @@ import { createErrorReporter } from '../src/runtime/error-log.js';
 import type { ErrorReporter } from '../src/runtime/error-log.js';
 import type { ErrorDiagnostic } from '../src/runtime/diagnostics.js';
 import { RuntimeError } from '../src/runtime/configuration.js';
-import { RetainTaskQueue } from '../src/runtime/tasks.js';
 import type { OneBotClient, PreparedSend, ReadyIdentity } from '../src/onebot/client.js';
 import { runtimeFixture } from './helpers/runtime.js';
-import { InMemoryKnowledge, ManualDeadlines } from './helpers/knowledge.js';
+import { InMemoryKnowledge } from './helpers/knowledge.js';
 
 interface Output { text: string; finish?: 'stop' | 'max-tokens' }
 type Script = Output | ((data: Record<string, unknown>) => Output | Promise<Output>);
@@ -76,14 +77,32 @@ async function fixture(seed = false, input: Record<string, unknown> = {}, report
   const service = new InMemoryKnowledge(); const adapter = new KnowledgeAdapter(service);
   let memoryId: string | undefined;
   if (seed) {
-    const queue = new RetainTaskQueue(f.repository, { now: () => f.now }); const lease = await queue.claimNext(); assert.ok(lease);
-    const guard = queue.guard(lease); const task = f.repository.read().tasks[lease.taskId]!;
-    const coordinator = new BankCoordinator(f.repository, adapter, { now: () => f.now, schedule: new ManualDeadlines().schedule });
-    await coordinator.ensureBank(task.bankKey, guard);
-    memoryId = memoryIdFor(task.bankKey, 'world', 'tea');
-    const prepared = await coordinator.planVersion({ bankKey: task.bankKey, memoryId, operationKey: 'tea', kind: 'world',
-      text: '用户报告偏好。原话：我喜欢红茶', provenance: guard.provenance, entities: ['qq:200'] }, guard);
-    await coordinator.writeVersion(prepared, guard); await coordinator.activate(prepared, guard);
+    const original = f.repository.read().replies[first.replyId]!;
+    const { bankKey, provenance } = original;
+    const stored = f.repository.read().banks[bankKey]!;
+    const bank = await adapter.provisionBank({ bankKey, provisionMarker: stored.provisionMarker });
+    const eventId = memoryIdFor(bankKey, 'event', 'tea-event');
+    const eventRefs = [{ memoryId: eventId, version: 1 }];
+    memoryId = memoryIdFor(bankKey, 'opinion', 'tea');
+    const publish = (id: string, kind: 'event' | 'opinion', text: string): MemoryVersion => {
+      const closure = { ...provenance, dependencyVersions: kind === 'opinion' ? eventRefs : [] };
+      const doc = encodePluginDocument({ memoryId: id, version: 1, writeIntentId: `intent-${id}`, text, provenance: closure });
+      const docId = `doc-${id}`;
+      service.docs.set(docId, { id: docId, baseId: bank.baseId, title: doc.title, rawText: doc.content,
+        sourceType: 'text', charCount: doc.content.length, chunkCount: 0, createdAt: f.now });
+      return { memoryId: id, version: 1, botId: '100', personalityId: stored.personalityId, bankKey, kind,
+        provenance: closure, contentHash: doc.hash, writeIntentId: doc.header.writeIntentId,
+        state: 'active', vectorState: 'not_requested', docId, text: doc.text, active: true, tombstoned: false,
+        stale: false, freshness: 'fresh', createdAt: f.now, entities: ['qq:200'],
+        ...(kind === 'opinion' ? { opinion: { text: doc.text, opinionAt: f.now, eventRefs } } : {}) };
+    };
+    const rows = [publish(eventId, 'event', '我喜欢红茶'), publish(memoryId, 'opinion', '过去的判断是用户喜欢红茶')];
+    for (const memory of rows) await f.repository.transact({ kind: 'content', fence: f.repository.fence,
+      botId: memory.botId, personalityId: memory.personalityId, provenance: memory.provenance }, draft => {
+      draft.banks[bankKey]!.baseId = bank.baseId; draft.banks[bankKey]!.state = 'ready';
+      const id = memoryVersionKey(memory.memoryId, memory.version);
+      draft.memories[id] = memory; draft.activeMemory[memory.memoryId] = id;
+    });
     const second = await f.admit({ message_id: '2', message: [{ type: 'text', data: { text: '小忆 我喜欢什么茶' } }] });
     if (second.status !== 'accepted' || !second.replyId) throw new Error('fixture missing second reply');
     replyId = second.replyId;
@@ -165,11 +184,12 @@ test('online cancellation and elapsed deadline are explicit independent context 
     const result = await s.pipeline.run(s.replyId);
     assert.equal(result.state, 'cancelled');
     assert.equal(rows[0]?.replyId, s.replyId); assert.equal(rows[0]?.phase, 'admission');
-    assert.equal(rows[0]?.cancelled, !expired); assert.equal(rows[0]?.deadlineExceeded, expired);
+    // A deadline also aborts the online controller; deadlineExceeded distinguishes the cause.
+    assert.equal(rows[0]?.cancelled, true); assert.equal(rows[0]?.deadlineExceeded, expired);
   }
 });
 
-test('chat uses router then reply only, never waits retain or touches knowledge, and queues confirmed experience', async () => {
+test('chat uses router then reply and queues one sealed retain task after confirmed send', async () => {
   const s = await fixture();
   s.llm.put('router', { text: '{"mode":"chat"}' }); s.llm.put('reply', { text: '你好！[CQ:at,qq=all] 只是文字。' });
   const result = await s.pipeline.run(s.replyId);
@@ -177,8 +197,7 @@ test('chat uses router then reply only, never waits retain or touches knowledge,
   assert.deepEqual(s.service.calls, []);
   assert.equal(s.transport.sent.join(''), '你好！[CQ:at,qq=all] 只是文字。');
   const tasks = Object.values(s.f.repository.read().tasks);
-  assert.equal(tasks.find(task => task.kind === 'retain')!.state, 'pending');
-  assert.equal(tasks.filter(task => task.kind === 'experience').length, 1);
+  assert.deepEqual(tasks.map(task => [task.kind, task.state]), [['round-retain', 'pending']]);
   assert.ok(s.llm.calls.every(call => call.tools === undefined && call.purpose === undefined));
 });
 
@@ -233,16 +252,15 @@ test('recall plans, reads authorized evidence, validates digest and replies on f
   assert.equal(s.service.calls.includes('add'), false, 'online retrieval creates no new memory body');
 });
 
-test('pending-refresh summaries remain recallable and expose advisory freshness to the final reply', async () => {
+test('opinions already pending refresh do not rank or enter the reply', async () => {
   const s = await fixture(true);
   await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
     const memory = draft.memories[draft.activeMemory[s.memoryId!]!]!;
-    memory.kind = 'mental-model'; memory.freshness = 'pending_refresh';
+    memory.freshness = 'pending_refresh';
   });
   s.llm.put('router', { text: '{"mode":"recall"}' }); s.llm.put('recall', plan, digest);
   s.llm.put('reply', data => {
-    const evidence = data.evidence as { freshness: string }[];
-    assert.ok(evidence.length); assert.equal(evidence.every(item => item.freshness === 'pending_refresh'), true);
+    assert.deepEqual(data.evidence, []);
     return reply(data);
   });
   const result = await s.pipeline.run(s.replyId);
@@ -271,12 +289,12 @@ test('a refresh becoming dirty during digest does not cancel reply and refreshes
 for (const invalidation of ['hard-stale', 'forget', 'revoke'] as const) {
   test(`pending freshness never bypasses ${invalidation} while reply is in flight`, async () => {
     const s = await fixture(true);
-    await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
-      draft.memories[draft.activeMemory[s.memoryId!]!]!.freshness = 'pending_refresh';
-    });
     s.llm.put('router', { text: '{"mode":"recall"}' }); s.llm.put('recall', plan, digest); s.llm.put('reply', reply);
     s.llm.onCall = async model => {
       if (model !== 'reply') return;
+      await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
+        draft.memories[draft.activeMemory[s.memoryId!]!]!.freshness = 'pending_refresh';
+      });
       const memory = s.f.repository.read().memories[s.f.repository.read().activeMemory[s.memoryId!]!]!;
       if (invalidation === 'hard-stale') await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
         draft.memories[draft.activeMemory[s.memoryId!]!]!.stale = true;
@@ -365,21 +383,22 @@ test('fabricated digest citation gets one same-recall repair then raw evidence r
   assert.match(s.transport.sent.join(''), /红茶/);
 });
 
-test('reflect requests missing questions but at most three recall rounds use recall, never a sixth model', async () => {
+test('reflect plans twice before reading a single shared opinion evidence set', async () => {
   const s = await fixture(true);
-  s.llm.put('router', { text: '{"mode":"reflect"}' }); s.llm.put('recall', plan, digest, plan, digest, plan, digest);
-  const reflect = (data: Record<string, unknown>): Output => ({ text: JSON.stringify({
-    ...JSON.parse(digest(data).text) as Record<string, unknown>, needsMoreEvidence: true, missingQuestions: ['还有其它偏好吗？'],
-  }) });
-  s.llm.put('reflect', reflect, reflect, reflect); s.llm.put('reply', reply);
+  s.llm.put('router', { text: '{"mode":"reflect"}' });
+  s.llm.put('recall', plan, data => {
+    assert.ok(data.initialPlan); assert.equal(data.evidence, undefined);
+    return plan;
+  }, digest);
+  s.llm.put('reflect', data => ({ text: JSON.stringify({ ...JSON.parse(digest(data).text) as Record<string, unknown>, feedback: null }) }));
+  s.llm.put('reply', reply);
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed');
-  assert.deepEqual(s.models(), ['router', 'recall', 'recall', 'reflect', 'recall', 'recall', 'reflect', 'recall', 'recall', 'reflect', 'reply']);
-  assert.equal(s.llm.calls.length, 11); assert.equal(s.models().includes('retain'), false);
+  assert.deepEqual(s.models(), ['router', 'recall', 'recall', 'recall', 'reflect', 'reply']);
 });
 
 test('reflect failure preserves recall evidence and still uses the independent reply route', async () => {
-  const s = await fixture(true);
+  const s = await fixture(true, { budgets: { reflectMaxRecallRounds: 1 } });
   s.llm.put('router', { text: '{"mode":"reflect"}' }); s.llm.put('recall', plan, digest);
   s.llm.put('reflect', { text: 'bad' }, { text: 'bad' }); s.llm.put('reply', reply);
   const result = await s.pipeline.run(s.replyId);

@@ -123,6 +123,12 @@ An owner/path failure before a write starts is reported by its fixed code and
 quarantines the handle as well. Invalid caller arguments are checked before
 writes and do not themselves poison an otherwise healthy handle.
 
+## Chat history and round work
+
+The owned chat store keeps recent-chat rows and a separate `chat_work` staging table. History retention may trim a chat row without dropping work still held by an open round or an unfinished retention task. The work store keeps the authorized inbound text and only the outbound text needed for a confirmed text round; a confirmed image round uses receipt identity, not the outbound body.
+
+On cold reopen, the repository restores work against its persisted identity and provenance and applies deletion blocks before returning it to workers. An uncertain send is not replayed. A still-open round follows the original receipt window and first-handshake authorization described in [runtime lifecycle](runtime-lifecycle.md). Retention work is released after it no longer has a live owner; forgetting removes affected staged copies as well as history. This is within the owned repository transaction and recovery protocol, not a general cross-file SQLite transaction guarantee.
+
 ## Ownership and lifecycle
 
 Every operation checks `owner.isHeld()` and live root/file identities; ownership

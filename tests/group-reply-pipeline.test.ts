@@ -53,7 +53,8 @@ async function fixture(opts: { index?: boolean; dsh?: boolean; fits?: (request: 
     },
     cleanup: async () => {},
   };
-  const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async () => { throw new Error('must not recall'); } }, {
+  const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async key => ({ evidence: [],
+    scope: await policy.captureScope(key), mode: 'local-lexical', estimatedTokens: 15, tokenBudget: 4096, candidateCount: 0 }) }, {
     text: async (stage, _system, value, context) => {
       assert.equal(stage, 'reply'); await context.authorize();
       replies.push({ value, calls: context.budget.calls }); return 'group answer';

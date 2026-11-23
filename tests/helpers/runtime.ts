@@ -1,5 +1,5 @@
 import { parseConfig, selectPersonality, STAGES } from '../../src/config.js';
-import { inheritRoute } from '../../src/llm/routes.js';
+import { fingerprint, inheritRoute } from '../../src/llm/routes.js';
 import type { FiveRoutes } from '../../src/llm/routes.js';
 import { normalizeMessageEvent } from '../../src/onebot/protocol.js';
 import { emptyControlState, emptyLedger } from '../../src/storage/model.js';
@@ -75,6 +75,24 @@ export async function runtimeFixture(input: Record<string, unknown> = {}) {
     async admit(overrides: Record<string, unknown> = {}) {
       const value = message(overrides);
       return ingress.accept(value.normalized, value.hash, now);
+    },
+    /** Explicit fixture for work already queued by an older installation. */
+    async admitLegacy(overrides: Record<string, unknown> = {}) {
+      const value = message(overrides);
+      const accepted = await ingress.accept(value.normalized, value.hash, now);
+      if (accepted.status !== 'accepted') return accepted;
+      const reply = repository.read().replies[accepted.replyId]!;
+      const bank = repository.read().banks[reply.bankKey]!;
+      const taskId = `retain-${fingerprint(accepted.messageKey)}`;
+      await repository.transact({ kind: 'content', fence: repository.fence, botId: bank.botId, personalityId: bank.personalityId,
+        provenance: reply.provenance }, draft => {
+        draft.tasks[taskId] = { taskId, kind: 'retain', bankKey: reply.bankKey, snapshotId: reply.snapshotId,
+          provenance: structuredClone(reply.provenance), messageKey: accepted.messageKey,
+          routeFingerprint: fingerprint(draft.snapshots[reply.snapshotId]!.routes.retain), state: 'pending', stage: 'ingress_committed',
+          retryCount: 0, nextRunAt: now, leaseToken: 0, attemptCount: 0, attemptCalls: 0, checkpoint: {}, calls: 0, reservedTokens: 0, failureCodes: [] };
+        // Recreate a loaded pre-upgrade reply, not a production conversion path.
+      });
+      return accepted;
     },
     personality(type: 'group' | 'private' = 'group', id = '300') { return selectPersonality(current.config, type, id); },
   };

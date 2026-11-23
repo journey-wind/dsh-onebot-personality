@@ -14,13 +14,16 @@ import { evidenceQQIds, validateAtomicFacts, validateFacts } from './facts.js';
 import { FACT_INDEX_SYSTEM, indexFacts } from './fact-index.js';
 import { RETAIN_SYSTEM } from './retain-prompt.js';
 import { FactStore, conversationScope, evidenceInput, unionProvenance } from './fact-store.js';
+import { RoundRetainWorker } from './round-retain.js';
+import type { RoundRetainOptions } from './round-retain.js';
 
 export interface RetainWorkerOptions {
   signal: AbortSignal;
   isLive?: () => boolean;
   now?: () => number;
   derived: { markDirty(lease: TaskLease, memoryIds: readonly string[]): Promise<void> };
-  admitCall?: (lease: TaskLease) => Promise<void>;
+  authorizeRetainInputs?: NonNullable<RoundRetainOptions['authorizeRetainInputs']>;
+  admitCall?: NonNullable<RoundRetainOptions['admitCall']>;
   beforeCall?: (lease: TaskLease) => Promise<void>;
 }
 function sameClosure(a: Provenance, b: Provenance): boolean {
@@ -73,6 +76,10 @@ export class RetainWorker {
   private async runAttempt(lease: TaskLease): Promise<void> {
     this.taskQueue.guard(lease);
     const original = this.repository.read().tasks[lease.taskId]!;
+    if (original.kind === 'round-retain' || original.kind === 'opinion-refresh') {
+      await new RoundRetainWorker(this.repository, this.taskQueue, this.bankCoordinator, this.stageCaller, this.options).run(lease);
+      return;
+    }
     const snapshot = materializeSnapshot(this.repository.read().snapshots[original.snapshotId]);
     const input = this.incoming(original, snapshot);
     const guard = (): ContentGuard => {

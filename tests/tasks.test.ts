@@ -1,11 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runtimeFixture } from './helpers/runtime.js';
+import { fingerprint } from '../src/llm/routes.js';
+import { Outbox } from '../src/runtime/outbox.js';
+import { pendingQueueOccupancy } from '../src/runtime/round-seal.js';
 import { RetainTaskQueue } from '../src/runtime/tasks.js';
+import { memoryVersionKey } from '../src/storage/model.js';
+import type { DependencyVersion, MemoryVersion, StoredEvent } from '../src/storage/model.js';
+import { ControlRepository } from '../src/storage/repository.js';
+import type { ContentGuard } from '../src/storage/repository.js';
 
 async function fixture(input: Record<string, unknown> = {}) {
   const f = await runtimeFixture(input);
-  await f.admit();
+  await f.admitLegacy();
   const queue = new RetainTaskQueue(f.repository, { now: () => f.now, random: () => 0.5 });
   return { ...f, queue, clock: f };
 }
@@ -126,7 +133,7 @@ test('derived activation work serializes per bank while raw work can run beside 
 
 test('online congestion pauses new retain claims without erasing pending work', async () => {
   const f = await runtimeFixture();
-  await f.admit();
+  await f.admitLegacy();
   let congested = true;
   const queue = new RetainTaskQueue(f.repository, { now: () => f.now, onlineCongested: () => congested });
   assert.equal(await queue.claimNext(), undefined);
@@ -147,6 +154,89 @@ test('task route/snapshot and accumulated costs cannot be silently reset by meta
     draft.tasks[lease.taskId]!.calls = 0;
   }), /task-counters-cannot-roll-back/);
   assert.equal(f.repository.read().tasks[lease.taskId]!.calls, 1);
+});
+
+async function refreshFixture() {
+  const f = await runtimeFixture();
+  const admission = await f.admit();
+  assert.equal(admission.status, 'accepted');
+  const reply = f.repository.read().replies[admission.replyId]!;
+  const bank = f.repository.read().banks[reply.bankKey]!;
+  const guard: ContentGuard = { kind: 'content', fence: f.repository.fence, botId: bank.botId, personalityId: bank.personalityId,
+    provenance: reply.provenance };
+  const outbox = new Outbox(f.repository, { identity: { selfId: '100', connectionEpoch: 'test' },
+    prepareTextSend: () => ({ echo: 'test-echo', connectionEpoch: 'test', submit: async () => ({ state: 'succeeded', messageId: 'test-confirmed' }) }),
+  }, { authorizeReply: async () => guard, now: () => f.now, readConfiguration: () => f.current });
+  await outbox.prepare(reply.replyId, 'Synthetic fixture response.', reply.provenance);
+  assert.equal((await outbox.send(reply.replyId)).retainSeal?.state, 'sealed');
+  const queue = new RetainTaskQueue(f.repository, { now: () => f.now });
+  const lease = await queue.claimNext();
+  assert.ok(lease);
+  await queue.checkpoint(lease, 'derived_jobs_enqueued', {});
+  await queue.finish(lease);
+  const target: DependencyVersion = { memoryId: 'refresh-event', version: 1 };
+  const opinion: DependencyVersion = { memoryId: 'refresh-opinion', version: 1 };
+  const second: DependencyVersion = { memoryId: 'refresh-opinion-second', version: 1 };
+  const event: StoredEvent = { topic: 'fixture', description: 'synthetic event', status: 'planned', attribution: 'host-expression',
+    people: [], confidence: 'reported', inferred: false, timeliness: 'short-lived' };
+  await f.repository.transact(guard, draft => {
+    const ready = draft.banks[bank.bankKey]!;
+    ready.state = 'ready'; ready.baseId = 'synthetic-bank';
+    const common = { bankKey: bank.bankKey, botId: bank.botId, personalityId: bank.personalityId, provenance: reply.provenance,
+      contentHash: fingerprint('synthetic'), writeIntentId: 'fixture-only-intent', state: 'active', vectorState: 'ready',
+      active: true, tombstoned: false, stale: false, createdAt: f.now, entities: [], scopeKey: 'group:300', originReplyId: reply.replyId } as const;
+    const row: MemoryVersion = { ...common, entities: [], ...target, kind: 'event', event, freshness: 'fresh' };
+    for (const entry of [row, ...[opinion, second].map((ref, i): MemoryVersion => ({ ...common, ...ref, entities: [], kind: 'opinion',
+      opinion: { text: 'synthetic opinion', eventRefs: [target], opinionAt: f.now }, freshness: 'pending_refresh',
+      refreshRequested: { target, at: f.now + i } }))]) {
+      const key = memoryVersionKey(entry.memoryId, entry.version);
+      draft.memories[key] = entry; draft.activeMemory[entry.memoryId] = key;
+    }
+  });
+  const marker = (ref: DependencyVersion) => f.repository.read().memories[memoryVersionKey(ref.memoryId, ref.version)]?.refreshRequested;
+  return { f, queue, admission, guard, reply, target, opinion, second, marker };
+}
+
+test('refresh fan-out resumes after cold open and uses only available shared capacity', async () => {
+  const s = await refreshFixture();
+  const admission = await s.f.admit({ message_id: '2' });
+  assert.equal(admission.status, 'accepted');
+  assert.equal(pendingQueueOccupancy(s.f.repository.read()), 1, 'open online round holds the only slot');
+  assert.equal(await s.queue.enqueueOpinionRefresh(1, 2), 0);
+  assert.ok(s.marker(s.opinion)); assert.ok(s.marker(s.second));
+  await s.f.repository.close();
+  const repository = await ControlRepository.open(s.f.control, s.f.ledger, { ownerId: 'refresh-cold', isHeld: () => true }, { now: s.f.now });
+  const queue = new RetainTaskQueue(repository, { now: () => s.f.now });
+  assert.deepEqual(await Promise.all([queue.enqueueOpinionRefresh(1, 2), queue.enqueueOpinionRefresh(1, 2)]), [1, 0]);
+  assert.equal(pendingQueueOccupancy(repository.read()), 1);
+  const tasks = () => Object.values(repository.read().tasks).filter(task => task.kind === 'opinion-refresh');
+  const [first] = tasks();
+  assert.ok(first);
+  assert.deepEqual(first.refreshTarget, s.opinion);
+  assert.equal(first.replyId, s.reply.replyId);
+  assert.equal(first.snapshotId, s.reply.snapshotId);
+  assert.equal(first.routeFingerprint, fingerprint(repository.read().snapshots[s.reply.snapshotId]!.routes.retain));
+  assert.deepEqual(first.provenance.dependencyVersions.map(ref => ref.memoryId), [s.target.memoryId, s.opinion.memoryId]);
+  assert.equal(repository.read().memories[memoryVersionKey(s.opinion.memoryId, s.opinion.version)]?.refreshRequested, undefined);
+  assert.ok(repository.read().memories[memoryVersionKey(s.second.memoryId, s.second.version)]?.refreshRequested);
+  const lease = await queue.claimNext();
+  assert.ok(lease); assert.equal(lease.taskId, first.taskId);
+  await queue.checkpoint(lease, 'derived_jobs_enqueued', {}); await queue.finish(lease);
+  s.f.advance(1);
+  assert.equal(await queue.enqueueOpinionRefresh(1, 2), 1);
+  assert.equal(await queue.enqueueOpinionRefresh(1, 2), 0);
+  assert.deepEqual(tasks().map(task => task.refreshTarget), [s.opinion, s.second]);
+});
+
+test('forget and shutdown do not turn durable refresh requests into new work', async () => {
+  const s = await refreshFixture();
+  s.queue.stop();
+  assert.equal(await s.queue.enqueueOpinionRefresh(2, 2), 0);
+  assert.ok(s.marker(s.opinion));
+  await s.f.repository.recordDeletion('forget-refresh-origin', { kind: 'messages', messageKeys: [s.admission.messageKey] });
+  const queue = new RetainTaskQueue(s.f.repository, { now: () => s.f.now });
+  assert.equal(await queue.enqueueOpinionRefresh(2, 2), 0);
+  assert.equal(Object.values(s.f.repository.read().tasks).some(task => task.kind === 'opinion-refresh'), false);
 });
 
 test('completion requires derived enqueue checkpoint, stages cannot regress and stop fences late work', async () => {

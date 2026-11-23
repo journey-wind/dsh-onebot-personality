@@ -32,6 +32,7 @@ export interface WorkerLoopOptions {
    */
   stopOwnedWork: () => void;
   cleanupTopics?: () => Promise<void>;
+  sealRounds?: (limit: number) => Promise<void>;
   tickMs?: number;
   leaseMs?: number;
   heartbeatMs?: number;
@@ -88,6 +89,7 @@ export class WorkerLoop {
   private readonly due: Auxiliary = { operation: undefined, nextAt: 0, failures: 0 };
   private readonly maintenanceState: Auxiliary = { operation: undefined, nextAt: 0, failures: 0 };
   private readonly topicCleanup: Auxiliary = { operation: undefined, nextAt: 0, failures: 0 };
+  private readonly roundSeal: Auxiliary = { operation: undefined, nextAt: 0, failures: 0 };
   private readonly tickMs: number;
   private readonly leaseMs: number;
   private readonly heartbeatMs: number;
@@ -314,7 +316,12 @@ export class WorkerLoop {
     if (this.options.cleanupTopics) this.launchAuxiliary(this.topicCleanup, this.options.cleanupTopics,
       config.memory.retryInitialMs, config.memory.retryMaxMs);
     // Auxiliary lanes are single-flight, bounded and independently retried, with NO retain LLM quota charge.
-    this.launchAuxiliary(this.due, () => this.derived.enqueueDue(config.memory.cleanupBatch), config.memory.retryInitialMs, config.memory.retryMaxMs);
+    if (this.options.sealRounds) this.launchAuxiliary(this.roundSeal, () => this.options.sealRounds!(config.memory.cleanupBatch),
+      config.memory.retryInitialMs, config.memory.retryMaxMs);
+    this.launchAuxiliary(this.due, async () => {
+      await this.taskQueue.enqueueOpinionRefresh(config.budgets.maxPendingTasks, config.memory.cleanupBatch);
+      if (this.live()) await this.derived.enqueueDue(config.memory.cleanupBatch);
+    }, config.memory.retryInitialMs, config.memory.retryMaxMs);
     if (this.maintenance) this.launchAuxiliary(this.maintenanceState, () => this.maintenance!.tick(config.memory.cleanupBatch),
       config.memory.retryInitialMs, config.memory.retryMaxMs);
     await this.heartbeat(this.now());

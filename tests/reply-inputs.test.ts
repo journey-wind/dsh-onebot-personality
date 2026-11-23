@@ -78,7 +78,8 @@ async function fixture(dsh = false, vision = false) {
     await input.context.authorize(); replyInputs.push(input.payload); return 'one answer';
   };
   generate.waitForIdle = async (_conversation, context) => { await context.authorize(); await wait?.(); };
-  const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async () => { throw new Error('chat must not recall'); } }, caller, {
+  const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async key => ({ evidence: [],
+    scope: await policy.captureScope(key), mode: 'local-lexical', estimatedTokens: 15, tokenBudget: 4096, candidateCount: 0 }) }, caller, {
     prepare: async (id, _output, provenance) => {
       const guard = await policy.authorizeReply({ ...f.repository.read().replies[id]!, provenance }, false);
       await f.repository.transact(guard, state => { state.replies[id]!.state = 'prepared'; });

@@ -12,7 +12,7 @@ import { runtimeFixture } from './helpers/runtime.js';
 import { InMemoryKnowledge, ManualDeadlines } from './helpers/knowledge.js';
 
 async function fixture() {
-  const f = await runtimeFixture(); await f.admit();
+  const f = await runtimeFixture(); await f.admitLegacy();
   const queue = new RetainTaskQueue(f.repository, { now: () => f.now }); const lease = await queue.claimNext(); assert.ok(lease);
   const guard = queue.guard(lease); const task = f.repository.read().tasks[lease.taskId]!;
   const service = new InMemoryKnowledge();
@@ -43,7 +43,7 @@ test('one forget batch shares its deletion cap across multiple persona banks', a
   config.allow.groupIds.push('301');
   config.personalities.push({ ...structuredClone(config.personalities[0]!), id: 'second-persona', name: '小月', aliases: [] });
   config.bindings.groups.push({ id: '301', personalityId: 'second-persona' }); await s.f.changeConfiguration(config);
-  await s.f.admit({ group_id: '301', message_id: 'other-bank-message' });
+  await s.f.admitLegacy({ group_id: '301', message_id: 'other-bank-message' });
   const lease = await s.queue.claimNext(); assert.ok(lease); const guard = s.queue.guard(lease);
   const task = s.f.repository.read().tasks[lease.taskId]!; await s.banks.ensureBank(task.bankKey, guard);
   const plan = await s.banks.planVersion({ bankKey: task.bankKey, memoryId: memoryIdFor(task.bankKey, 'raw', 'second'), operationKey: 'second',
@@ -101,7 +101,7 @@ test('derived scope/generated metadata persists and cannot be silently changed b
 test('old-epoch source deletion does not remove the valid newer-epoch refresh intent', async () => {
   const s = await fixture(); const ref = s.guard.provenance.sourceRefs[0]!;
   await s.f.repository.recordDeletion('revoke-old', { kind: 'source', sourceId: ref.sourceId, throughEpoch: ref.sourceEpoch }, 'revoke');
-  const admitted = await s.f.admit({ message_id: 'new-epoch' }); assert.equal(admitted.status, 'accepted');
+  const admitted = await s.f.admitLegacy({ message_id: 'new-epoch' }); assert.equal(admitted.status, 'accepted');
   const lease = await s.queue.claimNext(); assert.ok(lease); const guard = s.queue.guard(lease);
   const task = s.f.repository.read().tasks[lease.taskId]!; const snapshot = s.f.repository.read().snapshots[task.snapshotId]!;
   const newEpoch = guard.provenance.sourceRefs[0]!.sourceEpoch;

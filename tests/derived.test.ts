@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { GenerateOptions, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { STAGES } from '../src/config.js';
 import { DispatchDeferred, StageCaller } from '../src/llm/calls.js';
+import { fingerprint } from '../src/llm/routes.js';
 import { BankCoordinator, memoryIdFor } from '../src/memory/banks.js';
 import { DERIVED_TEMPLATES, MENTAL_TEMPLATES, DerivedManager, derivedScopeKey, validateDerivedOutput } from '../src/memory/derived.js';
 import type { DerivedManagerOptions } from '../src/memory/derived.js';
@@ -77,7 +78,19 @@ async function fixture(input: Record<string, unknown> = {}) {
   let sequence = 0;
   const seed = async (text = '我喜欢茶', overrides: Record<string, unknown> = {}, count = 1, finish = true) => {
     const admission = await runtime.admit({ message_id: String(++sequence), message: [{ type: 'text', data: { text } }], ...overrides });
-    assert.equal(admission.status, 'accepted'); const lease = await queue.claimNext(); assert.ok(lease);
+    assert.equal(admission.status, 'accepted');
+    // This fixture exercises the pre-existing derived pipeline from a legacy in-flight retain.
+    const reply = runtime.repository.read().replies[admission.replyId]!;
+    const snapshot = runtime.repository.read().snapshots[reply.snapshotId]!;
+    const taskId = `legacy-retain-${fingerprint(admission.messageKey)}`;
+    await runtime.repository.transact({ kind: 'content', fence: runtime.repository.fence,
+      botId: '100', personalityId: snapshot.personality.id, provenance: reply.provenance }, draft => {
+      draft.tasks[taskId] = { taskId, kind: 'retain', bankKey: reply.bankKey, snapshotId: reply.snapshotId,
+        provenance: reply.provenance, messageKey: admission.messageKey, routeFingerprint: fingerprint(snapshot.routes.retain),
+        state: 'pending', stage: 'ingress_committed', retryCount: 0, nextRunAt: runtime.now,
+        leaseToken: 0, attemptCount: 0, attemptCalls: 0, checkpoint: {}, calls: 0, reservedTokens: 0, failureCodes: [] };
+    });
+    const lease = await queue.claimNext(); assert.ok(lease);
     const task = runtime.repository.read().tasks[lease.taskId]!; assert.equal(task.kind, 'retain');
     const message = runtime.repository.read().messages[task.messageKey!]!;
     const scopeKey = derivedScopeKey(message.conversationType, message.conversationId);
@@ -308,9 +321,6 @@ test('equivalent template metadata does not replace a version held by an online 
     { type: 'at', data: { qq: '100' } }, { type: 'text', data: { text: '请回答' } },
   ] });
   assert.ok(admission.status === 'accepted' && admission.replyId);
-  await f.runtime.repository.transact({ kind: 'metadata', fence: f.runtime.repository.fence }, draft => {
-    draft.tasks[admission.retainTaskId]!.nextRunAt = f.runtime.now + 600_000;
-  });
   const before = activeFacts(f)[0]!; await f.manager().run(await due(f, 'observation'));
   const after = activeFacts(f).find(memory => memory.memoryId === original.memoryIds[0])!;
   assert.equal(after.version, before.version); assert.equal(after.docId, before.docId); assert.equal(after.text, before.text);

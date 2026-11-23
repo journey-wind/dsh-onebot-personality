@@ -4,6 +4,7 @@ import type { PluginConfig } from '../config.js';
 import { fingerprint, freezeDeep } from '../llm/routes.js';
 import type { VerifiedPluginDocument } from '../memory/knowledge.js';
 import type { OneBotClient, ReadyIdentity } from '../onebot/client.js';
+import { sanitizeSecrets } from '../onebot/protocol.js';
 import { RuntimeError, sourceStillAllowed } from '../runtime/configuration.js';
 import type { ConfigurationReader } from '../runtime/configuration.js';
 import { bankKeyFor } from '../runtime/ingress.js';
@@ -46,11 +47,15 @@ interface Capture {
   readonly generations: ReadonlyMap<string, number>;
 }
 interface CacheEntry { readonly proof: MembershipProof; readonly generation: number }
+export interface MemoryCandidate extends MemoryVersion {
+  /** Opinion formation time; projected only after authorizing the opinion and its dependencies. */
+  readonly opinionAt?: number;
+}
 interface CandidateIndex {
   readonly state: Readonly<ControlState>;
   readonly validUntil: number;
-  readonly memories: readonly MemoryVersion[];
-  readonly byDoc: ReadonlyMap<string, MemoryVersion>;
+  readonly memories: readonly MemoryCandidate[];
+  readonly byDoc: ReadonlyMap<string, MemoryCandidate>;
   readonly duplicateDocs: boolean;
   /** Metadata only. Checked against volatile deletion blocks on EVERY cache use. */
   readonly provenance?: Provenance;
@@ -85,7 +90,7 @@ function metadata(memory: MemoryVersion): MemoryMetadata {
     botId: memory.botId, personalityId: memory.personalityId, active: memory.active, tombstoned: memory.tombstoned };
 }
 /** Do not spread/destructure an entire record: doing so would access the body before authorization. */
-function metadataCopy(memory: MemoryVersion): MemoryVersion {
+function metadataCopy(memory: MemoryVersion): MemoryCandidate {
   return freezeDeep({ memoryId: memory.memoryId, version: memory.version, botId: memory.botId,
     personalityId: memory.personalityId, bankKey: memory.bankKey, kind: memory.kind,
     provenance: projectClosure(memory.provenance), contentHash: memory.contentHash, writeIntentId: memory.writeIntentId,
@@ -93,6 +98,7 @@ function metadataCopy(memory: MemoryVersion): MemoryVersion {
     stale: memory.stale, freshness: memory.freshness, createdAt: memory.createdAt, entities: [...memory.entities],
     ...(memory.referenceOnly === undefined ? {} : { referenceOnly: memory.referenceOnly }),
     ...(memory.docId === undefined ? {} : { docId: memory.docId }),
+    ...(memory.kind !== 'opinion' || memory.opinion === undefined ? {} : { opinionAt: memory.opinion.opinionAt }),
     ...(memory.eventStart === undefined ? {} : { eventStart: memory.eventStart }),
     ...(memory.eventEnd === undefined ? {} : { eventEnd: memory.eventEnd }),
     ...(memory.supersedes === undefined ? {} : { supersedes: { ...memory.supersedes } }),
@@ -114,6 +120,7 @@ export class LivePolicy {
   private readonly now: () => number;
   private readonly scopes = new WeakMap<AuthorizedScope, Capture>();
   private readonly candidateIndices = new WeakMap<AuthorizedScope, CandidateIndex>();
+  private readonly opinionIndices = new WeakMap<AuthorizedScope, CandidateIndex>();
   private readonly members = new Map<string, CacheEntry>();
   private readonly generations = new Map<string, number>();
   private cacheConfiguration: PluginConfig | undefined;
@@ -354,10 +361,15 @@ export class LivePolicy {
     const value: MemoryMetadata = memory ? metadata(memory) : { ...projectClosure(provenance), memoryId: 'live-policy-input-closure',
       version: 1, botId: scope.botId, personalityId: scope.personalityId, active: true, tombstoned: false };
     if (!memoryUsable(value, scope, sources, this.now(), options)) return false;
+    const validOpinionRefs = (item: MemoryVersion): boolean => item.kind !== 'opinion'
+      || (item.opinion !== undefined && item.opinion.eventRefs.every(ref =>
+        item.provenance.dependencyVersions.some(dep => dep.memoryId === ref.memoryId && dep.version === ref.version)
+        && state.memories[memoryVersionKey(ref.memoryId, ref.version)]?.kind === 'event'));
+    if (memory && !validOpinionRefs(memory)) return false;
     for (const dep of provenance.dependencyVersions) {
       const dependency = state.memories[memoryVersionKey(dep.memoryId, dep.version)];
       if (!dependency || !this.active(dependency, state, capture.bankKey) || !contains(provenance, dependency.provenance)
-        || !memoryUsable(metadata(dependency), scope, sources, this.now(), options)) return false;
+        || !validOpinionRefs(dependency) || !memoryUsable(metadata(dependency), scope, sources, this.now(), options)) return false;
     }
     return true;
   }
@@ -366,6 +378,78 @@ export class LivePolicy {
     // Includes volatile deletion blocks, which are intentionally not exposed in repository.read().
     this.repository.assertContentAllowed({ kind: 'content', fence: this.repository.fence, botId: scope.botId,
       personalityId: scope.personalityId, provenance });
+  }
+
+  sanitizeRetainVisualDescription(description: string): string {
+    const token = this.options.readConfiguration().config.onebot.token;
+    return sanitizeSecrets(description, token ? [token] : []).replace(/(?:https?|wss?):\/\/[^\s]+/giu, '[REDACTED_URL]').trim().slice(0, 2048);
+  }
+
+  /** Current policy for sealed-round admission only: never authorizes model dispatch or sending. */
+  async authorizeRoundRetain(reply: ReplyRecord): Promise<ContentGuard> {
+    return this.authorizeHistoricalRound(reply);
+  }
+
+  /** Model/retention input authority for an already sealed round, never permission to send. */
+  async authorizeRetainInputs(reply: ReplyRecord, provenance: Provenance): Promise<ContentGuard> {
+    return this.authorizeHistoricalRound(reply, provenance);
+  }
+
+  private async authorizeHistoricalRound(reply: ReplyRecord, input?: Provenance): Promise<ContentGuard> {
+    const observed = this.options.readConfiguration();
+    const state = this.repository.read();
+    const message = state.messages[reply.messageKey];
+    const identity = this.options.onebot.identity;
+    const now = this.now();
+    const config = observed.config;
+    if (!message || !identity || !config.onebot.enabled || !observed.revision || state.configRevision !== observed.revision
+      || identity.selfId !== config.onebot.expectedSelfId || identity.selfId !== message.botId || !identity.connectionEpoch
+      || !Number.isSafeInteger(now) || now < message.receivedAt || message.state !== 'active') return fail();
+    const persona = selectPersonality(config, message.conversationType, message.conversationId);
+    const bankKey = bankKeyFor(message.botId, persona.id);
+    const bank = state.banks[bankKey];
+    if (persona.id !== message.personalityId || reply.bankKey !== bankKey || reply.snapshotId !== message.snapshotId
+      || !state.snapshots[message.snapshotId] || !bank || bank.botId !== message.botId || bank.personalityId !== persona.id
+      || state.pausedBanks[bankKey] || ['blocked', 'suspended', 'retiring'].includes(bank.state)
+      || !(message.conversationType === 'group' ? config.allow.groupIds : config.allow.privateUserIds).includes(message.conversationId)
+      || (persona.visibility === 'fully-shared' && !config.security.confirmSharedPrivateToGroups)
+      || (message.conversationType === 'private' && (message.author.kind !== 'qq' || message.author.qqId !== message.conversationId))) return fail();
+    const checkReply = (current: Readonly<ControlState>): boolean => {
+      const persisted = current.replies[reply.replyId];
+      const activeBank = current.banks[bankKey];
+      return !!persisted && persisted.retainMode === 'round' && !persisted.mergedInto
+        && (input === undefined ? !persisted.retainSeal : persisted.retainSeal?.state === 'sealed'
+          && persisted.retainSeal.segmentIds.length > 0 && same(persisted.retainSeal, reply.retainSeal ?? null))
+        && ['completed', 'partial', 'unknown'].includes(persisted.state) && persisted.messageKey === reply.messageKey
+        && persisted.snapshotId === reply.snapshotId && persisted.bankKey === reply.bankKey
+        && same(persisted.provenance, reply.provenance)
+        && same(persisted.inputMessageKeys ?? [persisted.messageKey], reply.inputMessageKeys ?? [reply.messageKey])
+        && !!activeBank && activeBank.botId === message.botId && activeBank.personalityId === persona.id
+        && !current.pausedBanks[bankKey] && !['blocked', 'suspended', 'retiring'].includes(activeBank.state);
+    };
+    if (!checkReply(state)) return fail();
+    // Do not attach this capture to the old reply deadline/config revisions. The explicit
+    // reply check below binds it to persisted terminal metadata, while check() fences live policy.
+    const capture: Capture = { messageKey: message.key, replyId: undefined, config, configHash: configurationHash(config),
+      revision: observed.revision, authEpoch: state.authEpoch, bindingRevision: state.bindingRevision, identity: { ...identity },
+      deadlineAt: Number.MAX_SAFE_INTEGER, allowLateExperience: false, createdAt: now, messageHash: messageIdentity(message), bankKey,
+      generations: new Map() };
+    const base = this.closure(state, bankKey, [original(message), reply.provenance]);
+    if (!contains(reply.provenance, base) || !(reply.inputMessageKeys ?? [message.key]).every(key => base.messageKeys.includes(key))) return fail();
+    const provenance = freezeDeep(input === undefined ? base : this.closure(state, bankKey, [base, input]));
+    const scope = await this.scope(capture, provenance.sourceRefs);
+    const completed = this.getCapture(scope);
+    const validateLive = (): boolean => {
+      try {
+        const current = this.check(completed);
+        if (!checkReply(current)) return false;
+        this.assertClosure(provenance, scope, current, completed);
+        return true;
+      } catch { return false; }
+    };
+    if (!validateLive()) return fail();
+    return Object.freeze({ kind: 'content', fence: this.repository.fence, botId: scope.botId,
+      personalityId: scope.personalityId, provenance, validateLive });
   }
 
   /** Call before every stage with its accumulated ALL-input provenance; force before EACH send segment.
@@ -398,12 +482,13 @@ export class LivePolicy {
    * Repository state identity fences every mapping/source/version; scope identity binds the
    * snapshot, requester and proof generations. Config/owner/deadline and original-input guards
    * run even on a hit. Time and volatile pending deletions are NOT covered by state identity. */
-  private candidateIndex(scope: AuthorizedScope): CandidateIndex {
+  private candidateIndex(scope: AuthorizedScope, kind?: 'opinion'): CandidateIndex {
     const capture = this.getCapture(scope);
     const state = this.check(capture);
     this.assertClosure(original(state.messages[capture.messageKey]!), scope, state, capture);
     const now = this.now();
-    const cached = this.candidateIndices.get(scope);
+    const cache = kind === 'opinion' ? this.opinionIndices : this.candidateIndices;
+    const cached = cache.get(scope);
     if (cached?.state === state && now < cached.validUntil) {
       try {
         if (cached.provenance) this.assertAllowed(cached.provenance, scope);
@@ -411,18 +496,20 @@ export class LivePolicy {
       } catch { /* A pending deletion can precede the next immutable repository state. */ }
     }
     const bank = state.banks[capture.bankKey];
-    const result: MemoryVersion[] = [];
+    const result: MemoryCandidate[] = [];
     if (bank?.state === 'ready' && bank.baseId) for (const key of Object.values(state.activeMemory)) {
       const memory = state.memories[key];
-      if (!memory || !memory.docId || !this.active(memory, state, capture.bankKey)
+      if (!memory || !memory.docId || (kind === 'opinion'
+        ? memory.kind !== 'opinion' || memory.freshness !== 'fresh' || memory.referenceOnly
+        : memory.kind === 'event') || !this.active(memory, state, capture.bankKey)
         || !this.usable(memory.provenance, scope, state, capture, memory)) continue;
       try { this.assertAllowed(memory.provenance, scope); }
       catch { continue; }
-      // Entities/time are copied only AFTER this exact record's complete authorization.
+      // Ranking metadata is copied only AFTER this exact record's complete authorization.
       result.push(metadataCopy(memory));
     }
     const memories = Object.freeze(result.sort((a, b) => a.memoryId.localeCompare(b.memoryId) || a.version - b.version));
-    const byDoc = new Map<string, MemoryVersion>();
+    const byDoc = new Map<string, MemoryCandidate>();
     let duplicateDocs = false;
     for (const memory of memories) {
       if (byDoc.has(memory.docId!)) duplicateDocs = true;
@@ -435,7 +522,7 @@ export class LivePolicy {
       ...(provenance === undefined ? {} : { provenance }) };
     if (provenance) this.assertAllowed(provenance, scope);
     this.check(capture);
-    this.candidateIndices.set(scope, index);
+    cache.set(scope, index);
     return index;
   }
 
@@ -445,14 +532,14 @@ export class LivePolicy {
   }
 
   /** Metadata-only candidate formation. Neither local text nor knowledge bodies are read here. */
-  candidates(scope: AuthorizedScope): readonly MemoryVersion[] {
+  candidates(scope: AuthorizedScope, kind?: 'opinion'): readonly MemoryCandidate[] {
     if (scope.allowedSources.length === 0) return [];
-    return this.candidateIndex(scope).memories;
+    return this.candidateIndex(scope, kind).memories;
   }
 
   /** KnowledgeAdapter callback, before AND after reads. Unknown, duplicate or old doc mappings deny.
    * Empty input performs no storage/service I/O. An empty scope never grants a nonempty set. */
-  authorizeDocuments(scope: AuthorizedScope, docIds: readonly string[], documents?: readonly VerifiedPluginDocument[]): void {
+  authorizeDocuments(scope: AuthorizedScope, docIds: readonly string[], documents?: readonly VerifiedPluginDocument[], kind?: 'opinion'): void {
     if (docIds.length === 0) {
       if (documents && documents.length !== 0) return fail();
       return;
@@ -462,12 +549,8 @@ export class LivePolicy {
     const state = this.check(capture);
     const bank = state.banks[capture.bankKey];
     if (!bank || bank.state !== 'ready' || !bank.baseId || new Set(docIds).size !== docIds.length) return fail();
-    const byDoc = new Map<string, MemoryVersion>();
-    for (const memory of this.candidates(scope)) {
-      if (!memory.docId) continue;
-      if (byDoc.has(memory.docId)) return fail();
-      byDoc.set(memory.docId, memory);
-    }
+    const { byDoc, duplicateDocs } = this.candidateIndex(scope, kind);
+    if (duplicateDocs) return fail();
     const ids = new Set(docIds);
     for (const docId of docIds) if (!byDoc.has(docId)) return fail();
     if (documents !== undefined) {
@@ -487,13 +570,13 @@ export class LivePolicy {
 
   /** Final synchronous document authority. Uses only captured, still-live membership proofs and
    * metadata; never refreshes membership or touches a private body. Pending deletion blocks count. */
-  validateDocumentsLive(scope: AuthorizedScope, docIds: readonly string[], documents?: readonly VerifiedPluginDocument[]): boolean {
+  validateDocumentsLive(scope: AuthorizedScope, docIds: readonly string[], documents?: readonly VerifiedPluginDocument[], kind?: 'opinion'): boolean {
     try {
       if (docIds.length === 0) return documents === undefined || documents.length === 0;
       const capture = this.getCapture(scope);
       const state = this.check(capture);
       this.assertClosure(original(state.messages[capture.messageKey]!), scope, state, capture);
-      this.authorizeDocuments(scope, docIds, documents);
+      this.authorizeDocuments(scope, docIds, documents, kind);
       return true;
     } catch { return false; }
   }

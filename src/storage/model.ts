@@ -146,10 +146,55 @@ export const factBatchSchema = z.object({
 export type FactPublication = z.infer<typeof factPublicationSchema>;
 export type FactBatch = z.infer<typeof factBatchSchema>;
 
+export const eventSchema = z.object({
+  topic: z.string().trim().min(1).max(256),
+  description: z.string().trim().min(1).max(8192),
+  status: z.enum(['occurred', 'planned', 'ongoing', 'cancelled', 'unknown']),
+  attribution: z.enum(['user-report', 'host-expression', 'visual-description']),
+  occurredAt: eventTimestamp.optional(), place: z.string().trim().min(1).max(256).optional(),
+  people: z.array(z.string().trim().min(1).max(128)).max(32),
+  confidence: z.enum(['reported', 'corroborated', 'disputed', 'inferred', 'unknown']),
+  inferred: z.boolean(), timeliness: timelinessSchema,
+}).strict();
+export type StoredEvent = z.infer<typeof eventSchema>;
+export const emotionNames = ['快乐', '悲伤', '恐惧', '厌恶', '愤怒', '惊讶', '信任', '期待'] as const;
+export const emotionSchema = z.union([
+  z.object({ kind: z.literal('中性') }).strict(),
+  z.object({ kind: z.literal('画像'), intensity: z.enum(['弱', '中', '强']),
+    scores: z.partialRecord(z.enum(emotionNames), positive.max(100)) }).strict()
+    .refine(value => Object.values(value.scores).reduce((sum, score) => sum + score, 0) === 100),
+]);
+export const opinionSchema = z.object({
+  text: z.string().trim().min(1).max(4096), opinionAt: eventTimestamp,
+  eventRefs: z.array(dependencySchema).min(1).max(20).refine(refs => new Set(refs.map(ref => JSON.stringify(ref))).size === refs.length),
+  emotion: emotionSchema.optional(), expressionRef: dependencySchema.optional(),
+  reflection: z.object({ original: dependencySchema, feedback: dependencySchema,
+    priorJudgment: z.string().trim().min(1).max(2048), judgment: z.string().trim().min(1).max(2048),
+    conditions: z.string().trim().min(1).max(2048) }).strict().optional(),
+}).strict();
+export type StoredOpinion = z.infer<typeof opinionSchema>;
+export const roundCheckpointSchema = z.object({
+  at: timestamp,
+  inputIdentity: hash,
+  events: z.array(z.object({ event: eventSchema, input: positive }).strict()).max(32).optional(),
+  opinion: z.object({ text: z.string().trim().min(1).max(4096), eventNumbers: z.array(z.number().int().safe()).max(100),
+    emotion: emotionSchema.optional(), emotionEvent: z.number().int().safe().optional() }).strict().nullable().optional(),
+  eventMap: z.record(z.string(), dependencySchema.nullable()).optional(),
+  feedbackEvents: z.array(positive.max(32)).max(32).optional(),
+  eventPlan: z.object({
+    number: positive.max(32), bankRevision: count,
+    event: eventSchema, target: dependencySchema.optional(), operationKey: key,
+  }).strict().optional(),
+  opinionDone: z.boolean().optional(),
+  refresh: z.object({ revision: count, result: opinionSchema.nullable() }).strict().optional(),
+  reflectionDone: z.array(key).optional(),
+  reflection: z.record(z.string(), opinionSchema.nullable()).optional(),
+}).strict();
 export const taskSchema = z.object({
-  taskId: key, kind: z.enum(['retain', 'experience', 'observation', 'mental-model']),
+  taskId: key, kind: z.enum(['retain', 'experience', 'observation', 'mental-model', 'round-retain', 'opinion-refresh']),
   bankKey: key, snapshotId: key, provenance: provenanceSchema,
   messageKey: key.optional(), segmentId: key.optional(), templateId: key.optional(), scopeKey: key.optional(),
+  replyId: key.optional(), refreshTarget: dependencySchema.optional(),
   routeFingerprint: hash,
   state: z.enum(['pending', 'running', 'retry', 'done', 'dead-letter', 'cancelled']),
   stage: z.enum(['ingress_committed', 'raw_intent', 'raw_text_saved', 'raw_active', 'extracted_validated',
@@ -166,6 +211,7 @@ export const taskSchema = z.object({
     derivedFacts: z.array(factSchema).max(32).optional(),
     derivedEvidence: z.array(evidenceRecordSchema).max(64).optional(),
     derivedCoveredRevision: count.optional(),
+    round: roundCheckpointSchema.optional(),
     derived: z.object({ text: z.string().min(1).max(131072), memoryId: key, operationKey: key,
       inputBankRevision: count, coveredRevision: count }).strict().optional(),
   }).strict(),
@@ -183,7 +229,9 @@ export type BankRecord = z.infer<typeof bankSchema>;
 
 export const memorySchema = z.object({
   memoryId: key, version: positive, botId: id, personalityId: key, bankKey: key,
-  kind: z.enum(['raw', 'world', 'experience', 'observation', 'mental-model']),
+  kind: z.enum(['raw', 'world', 'experience', 'observation', 'mental-model', 'event', 'opinion']),
+  event: eventSchema.optional(), opinion: opinionSchema.optional(), originReplyId: key.optional(),
+  refreshRequested: z.object({ target: dependencySchema, at: timestamp }).strict().optional(),
   provenance: provenanceSchema,
   contentHash: hash, writeIntentId: key,
   state: z.enum(['planned', 'writing', 'text_saved', 'active', 'superseded', 'invalidated', 'cleanup_pending', 'cleaned', 'reconcile_required', 'failed']),
@@ -226,6 +274,11 @@ export const replySchema = z.object({
   mergedInto: key.optional(),
   /** Includes images from merged messages without changing the immutable admission marker. */
   mergedImageInput: z.boolean().optional(),
+  retainMode: z.literal('round').optional(),
+  retainSeal: z.object({ state: z.enum(['sealed', 'skipped']), segmentIds: z.array(key).max(100), at: timestamp }).strict().optional(),
+  retainVisualDescriptions: z.array(z.string().trim().min(1).max(2048)).max(8).optional(),
+  reflectionCandidates: z.object({ trigger: z.enum(['explicit_correction', 'outcome_conflict', 'explicit_review']),
+    messageKey: key, quoteStart: count, quoteEnd: positive, opinions: z.array(dependencySchema).min(1).max(5) }).strict().optional(),
   outputHash: hash.optional(), cancellationCode: key.optional(), stageErrors: z.array(key).max(100).optional(),
   dshTurn: z.object({
     sessionId: key,
@@ -240,7 +293,7 @@ export const segmentSchema = z.object({
   bodyHash: hash, text: z.string().max(65536).optional(),
   state: z.enum(['prepared', 'sending', 'succeeded', 'failed', 'unknown', 'cancelled']),
   echo: key.optional(), connectionEpoch: key.optional(), qqMessageId: key.optional(),
-  errorCode: key.optional(), experienceTaskId: key.optional(),
+  errorCode: key.optional(), experienceTaskId: key.optional(), roundConfirmed: z.literal(true).optional(),
   /** Trusted first local confirmation time, not synthesized for legacy success. */
   confirmedAt: timestamp.optional(),
   /** An uncertain attempted send is never retried; its text may await a live late confirmation. */

@@ -1,4 +1,5 @@
 import { fingerprint } from '../llm/routes.js';
+import { confirmedRoundSegment, isOpenRound, roundInputs } from '../runtime/round-seal.js';
 import { chatAffected, originalChatProvenance, sourceOf } from './chat.js';
 import type { ChatMetadata, ChatMutation, ChatWrite, StagedChatBody } from './chat.js';
 import type { ControlState, ForgetTarget, MessageRecord, Provenance, SegmentRecord } from './model.js';
@@ -92,8 +93,10 @@ function enqueueOutbound(state: ControlState, segment: SegmentRecord, next: () =
   if (reply.imageInput || reply.mergedImageInput || segment.state !== 'succeeded' || segment.text === undefined) return;
   const message = hostMessage(state, segment);
   const experience = segment.experienceTaskId === undefined ? undefined : state.tasks[segment.experienceTaskId];
-  if (!segment.qqMessageId || textHash(segment.text) !== segment.bodyHash || (!legacy && (!experience
-    || experience.kind !== 'experience' || experience.segmentId !== segment.segmentId))) return;
+  if (!segment.qqMessageId || textHash(segment.text) !== segment.bodyHash) return;
+  if (reply.retainMode === 'round') {
+    if (!confirmedRoundSegment(segment)) return;
+  } else if (!legacy && (!experience || experience.kind !== 'experience' || experience.segmentId !== segment.segmentId)) return;
   requireClosure(segment.provenance, reply.provenance);
   requireClosure(segment.provenance, originalChatProvenance(message));
   if (!allowed(message, segment.provenance)) return;
@@ -135,7 +138,7 @@ export function projectChatInserts(before: Readonly<ControlState> | undefined, d
 }
 
 interface WorkOwner { message: MessageRecord; segment?: SegmentRecord; provenance: Provenance }
-export function workOwners(state: ControlState, now: number): Map<string, WorkOwner> {
+export function workOwners(state: ControlState, now: number, cold = false): Map<string, WorkOwner> {
   const owners = new Map<string, WorkOwner>();
   const keepMessage = (message: MessageRecord) => owners.set(`inbound:${message.key}`, { message, provenance: originalChatProvenance(message) });
   const keepSegment = (segment: SegmentRecord) => {
@@ -143,18 +146,41 @@ export function workOwners(state: ControlState, now: number): Map<string, WorkOw
     owners.set(`outbound:${segment.segmentId}`, { message, segment, provenance: segment.provenance });
     return message;
   };
+  const openConfirmations = new Set<string>();
+  for (const segment of Object.values(state.segments)) {
+    const reply = state.replies[segment.replyId]!;
+    if (!isOpenRound(reply)) continue;
+    if (confirmedRoundSegment(segment)) {
+      openConfirmations.add(reply.replyId);
+      if (!reply.imageInput && !reply.mergedImageInput) keepSegment(segment);
+    } else if (segment.state === 'unknown' && segment.awaitingConfirmationUntil !== undefined) {
+      // Keep staged inputs until the seal transaction; an in-window receipt may be finishing
+      // authorization while any unrelated transaction sees the wall clock past the deadline.
+      openConfirmations.add(reply.replyId);
+    }
+  }
   for (const reply of Object.values(state.replies)) {
-    if (!noRecovery.has(reply.state)) for (const key of reply.inputMessageKeys ?? [reply.messageKey]) keepMessage(state.messages[key]!);
+    if (!noRecovery.has(reply.state) || openConfirmations.has(reply.replyId)) {
+      for (const key of roundInputs(reply)) keepMessage(state.messages[key]!);
+    }
   }
   for (const task of Object.values(state.tasks)) {
     // Explicit manual retries of dead letters are supported; they still own work until done/cancelled.
     if (task.state === 'done' || task.state === 'cancelled') continue;
     if (task.kind === 'retain' && task.messageKey) keepMessage(state.messages[task.messageKey]!);
     if (task.kind === 'experience' && task.segmentId) keepMessage(keepSegment(state.segments[task.segmentId]!));
+    if (task.kind === 'round-retain' && task.replyId) {
+      const reply = state.replies[task.replyId]!;
+      for (const key of roundInputs(reply)) keepMessage(state.messages[key]!);
+      for (const id of reply.retainSeal?.segmentIds ?? []) keepSegment(state.segments[id]!);
+    }
   }
   for (const segment of Object.values(state.segments)) {
+    const reply = state.replies[segment.replyId]!;
     if (segment.state === 'prepared' || segment.state === 'sending'
-      || (segment.state === 'unknown' && segment.awaitingConfirmationUntil !== undefined && segment.awaitingConfirmationUntil > now)) {
+      || (segment.state === 'unknown' && (reply.retainMode === 'round'
+        ? !cold && isOpenRound(reply) && segment.awaitingConfirmationUntil !== undefined
+        : (segment.awaitingConfirmationUntil ?? 0) > now))) {
       keepSegment(segment);
     }
   }
@@ -174,8 +200,8 @@ export function restoreWork(row: StagedChatBody, owner: WorkOwner): void {
 
 /** Writes only changed staging rows. In-memory state holds the active working set, not history. */
 export function projectChatWork(before: Readonly<ControlState> | undefined, draft: ControlState, now: number, allowed: CanStore,
-  priorIds?: ReadonlySet<string>, targets: readonly ForgetTarget[] = []): ChatMutation {
-  const current = workOwners(draft, now);
+  priorIds?: ReadonlySet<string>, targets: readonly ForgetTarget[] = [], cold = false): ChatMutation {
+  const current = workOwners(draft, now, cold);
   const stage: StagedChatBody[] = [];
   const unstage = new Set(priorIds);
   if (before && !priorIds) {

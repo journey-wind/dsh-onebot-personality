@@ -79,7 +79,7 @@ async function fixture(handler?: Handler, budgets: Record<string, unknown> = {},
   const runtime = await runtimeFixture({ models: Object.fromEntries(STAGES.map(stage => [stage,
     { selection: 'explicit', provider: `provider-${stage}`, model: `model-${stage}` },
   ])), budgets });
-  const admitted = await runtime.admit({ message: [{ type: 'text', data: { text: TEXT } }], ...message });
+  const admitted = await runtime.admitLegacy({ message: [{ type: 'text', data: { text: TEXT } }], ...message });
   assert.equal(admitted.status, 'accepted');
   const queue = new RetainTaskQueue(runtime.repository, { now: () => runtime.now, random: () => 0.5 });
   const lease = await queue.claimNext(); assert.ok(lease);
@@ -101,7 +101,7 @@ function active(f: Fixture) {
   return Object.values(f.runtime.repository.read().memories).filter(memory => memory.active && !memory.referenceOnly);
 }
 async function next(f: Fixture, text: string, overrides: Record<string, unknown> = {}) {
-  const admitted = await f.runtime.admit({ message_id: `next-${Object.keys(f.runtime.repository.read().messages).length}`,
+  const admitted = await f.runtime.admitLegacy({ message_id: `next-${Object.keys(f.runtime.repository.read().messages).length}`,
     message: [{ type: 'text', data: { text } }], ...overrides });
   assert.equal(admitted.status, 'accepted');
   const lease = await f.queue.claimNext(); assert.ok(lease); return lease;
@@ -609,7 +609,7 @@ test('legacy retain token limits/counters do not gate dispatch; pre-dispatch fai
 async function experienceFixture(state: 'succeeded' | 'unknown' | 'failed' = 'succeeded', empty = false) {
   const f = await fixture(input => input.facts ? indexes(input) : empty ? [] : [fact({ summary: '机器人表示喜欢茶' })]);
   const original = f.runtime.repository.read().tasks[f.lease.taskId]!;
-  await f.runtime.admit({ message_type: 'private', user_id: '200', message_id: 'private-1' });
+  await f.runtime.admitLegacy({ message_type: 'private', user_id: '200', message_id: 'private-1' });
   const privateMessage = Object.values(f.runtime.repository.read().messages).find(message => message.conversationType === 'private')!;
   const provenance: Provenance = { complete: true, sourceRefs: [...original.provenance.sourceRefs, privateMessage.sourceRef],
     messageKeys: [...original.provenance.messageKeys, privateMessage.key], dependencyVersions: [] };

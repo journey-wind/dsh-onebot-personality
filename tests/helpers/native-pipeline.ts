@@ -29,10 +29,13 @@ async function deadline<T>(pending: Promise<T>, label: string): Promise<T> {
     })]);
   } finally { clearTimeout(timer); }
 }
-async function until(check: () => boolean, label: string): Promise<void> {
+async function until(check: () => boolean, label: string, diagnostic?: () => unknown): Promise<void> {
   const end = Date.now() + DEADLINE_MS;
   while (!check()) {
-    if (Date.now() >= end) throw new Error(`native pipeline deadline: ${label}`);
+    if (Date.now() >= end) {
+      const status = diagnostic ? `; ${JSON.stringify(diagnostic())}` : '';
+      throw new Error(`native pipeline deadline: ${label}${status}`);
+    }
     await pause(20);
   }
 }
@@ -72,11 +75,14 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
           calls.push(config.model);
           const messages = options.messages as unknown as { content: { text: string }[] }[];
           const payload = JSON.parse(messages[0]!.content[0]!.text); const input = payload.task ?? payload;
-          const retainOutput = input.facts ? { indexes: input.facts.map((_: unknown, index: number) => ({ index,
-            eventTime: { expression: '', precision: 'unknown', ambiguous: true }, entities: [], relations: [] })) }
-            : input.sourceKind === 'confirmed-bot-behavior' ? []
-              : [{ summary: '用户向机器人问候', confidence: 'reported', inferred: false, timeliness: 'permanent-effect',
-                support: [{ evidenceId: null, quote: input.evidence?.[0]?.message }], opposition: [] }];
+          if (config.model === 'retain') {
+            assert.deepEqual(input.inputs.map((row: { number: number; role: string; text: string }) => [row.number, row.role, row.text]),
+              [[1, 'user-report', `${parseConfig().personalities[0]!.name} hello`], [2, 'host-expression', literalReply]]);
+            assert.equal(sent.length, 1, 'retain is dispatched after successful send confirmation');
+          }
+          const retainOutput = { events: [{ input: 1, event: { topic: '问候', description: '用户向机器人问候',
+            status: 'occurred', attribution: 'user-report', people: [], confidence: 'reported', inferred: false,
+            timeliness: 'permanent-effect' } }], opinion: null };
           const text = config.model === 'router' ? '{"items":[{"id":"m1","mode":"chat","topic":"greeting"}]}'
             : config.model === 'retain' ? JSON.stringify(retainOutput) : literalReply;
           yield { type: 'text-delta', index: 0, text };
@@ -148,6 +154,8 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
         token: 'native-pipeline-fixture-token', connectTimeoutMs: 5_000, actionTimeoutMs: 5_000 },
       persistence: { directory: join(root, 'personality-control'), privateDirectoryReady: true },
       allow: { groupIds: ['30003'] },
+      // This single-message fixture tests send→seal→retain, not the separately tested quiet period.
+      budgets: { newMessageWaitMs: 0 },
       models: Object.fromEntries(STAGES.map(stage => [stage, { selection: 'explicit', provider: 'mock', model: stage }])),
     });
     let current: CurrentConfiguration = Object.freeze({ config, revision: 'native-pipeline-isolated-v1' });
@@ -177,9 +185,14 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
     }), 'inbound gateway message');
     await until(() => {
       checkGateway(); const status = first.session.getStatus();
-      return sent.length === 1 && (status.tasks.done ?? 0) >= 2
+      return sent.length === 1 && status.tasks.done === 1
         && status.banks.reduce((sum, bank) => sum + bank.activeMemories, 0) === 1;
-    }, 'confirmed send plus atomic fact retention and empty reply extraction');
+    }, 'confirmed send plus sealed-round event retention', () => {
+      const { phase, storage, transport, workers, tasks, banks, ingress, rejectedEvents, errorCodes } = first.session.getStatus();
+      return { phase, storage: storage.state, transport: transport.state, workers, tasks, ingress, rejectedEvents, errorCodes,
+        banks: banks.map(({ state, activeMemories, unknownWrites }) => ({ state, activeMemories, unknownWrites })),
+        modelStages: calls, gatewayActions: actions.map(item => item.action), sent: sent.length };
+    });
     const status = first.session.getStatus();
     assert.equal(status.rejectedEvents, 0); assert.equal(status.storage.state, 'ready');
     assert.deepEqual(status.errorCodes, []); assert.deepEqual(status.workers.errorCodes, []);
@@ -188,19 +201,19 @@ export async function exerciseNativePipeline(ctx: Context, root: string, knowled
     assert.equal(actions.filter(value => value.action === 'get_group_member_info').length, 0);
     assert.equal(calls.filter(stage => stage === 'router').length, 1);
     assert.equal(calls.filter(stage => stage === 'reply').length, 1);
-    assert.ok(calls.filter(stage => stage === 'retain').length >= 3);
-    assert.ok(calls.every(stage => ['router', 'reply', 'retain'].includes(stage)));
+    assert.deepEqual(calls, ['router', 'reply', 'retain'], 'one extraction for the sealed round');
     const documents = knowledge.listBases().flatMap(base => knowledge.listDocuments(base.id))
       .filter(doc => !beforeDocumentIds.has(doc.id));
-    assert.equal(documents.length, 1, 'real public KnowledgeService contains only the atomic fact, no raw or reply document');
+    assert.equal(documents.length, 1, 'real public KnowledgeService contains one extracted event, no raw or reply document');
     const texts = documents.map(doc => {
       const detail = knowledge.getDocument(doc.id, { includeChunks: false });
       assert.equal(typeof detail.rawText, 'string');
       return decodePluginDocument(doc.title, detail.rawText!).text;
     });
-    assert.ok(texts[0]!.startsWith('用户向机器人问候'), 'atomic proposition is the knowledge body');
-    assert.ok(texts[0]!.includes(inboundText), 'complete original appears only as supporting evidence');
-    assert.equal(texts.some(text => text.includes(literalReply)), false, 'empty reply extraction never persists a standalone reply');
+    const event = JSON.parse(texts[0]!) as { description: string; attribution: string };
+    assert.equal(event.description, '用户向机器人问候'); assert.equal(event.attribution, 'user-report');
+    assert.equal(texts[0]!.includes(inboundText), false, 'raw inbound is not duplicated in the event document');
+    assert.equal(texts.some(text => text.includes(literalReply)), false, 'reply is not persisted as a standalone knowledge document');
     const firstClosed = deadline(once(socket, 'close'), 'first runtime websocket close');
     await deadline(first.close(), 'first owned runtime close'); owned = undefined;
     await firstClosed;

@@ -4,11 +4,11 @@
 
 默认 `vision.enabled=false`。启用须设置 `vision.confirmImageDisclosure=true`，并提供非空的精确 `vision.allowedHosts`。图片经插件和 Host 附件服务验证、规范化后，以 DSH 原生 `ImageBlock` 交给 **reply 模型供应商**，不是只发送一个 `@file` 路径字符串。
 
-新增的 **`vision.classifyWithRouter=false` 是独立授权开关**。开启后，原图也会发送给已有 **router 模型供应商**，事实图片描述会发送给配置的 recall/reflect 阶段供应商。不同槽位可能对应不同供应商；旧配置、旧快照缺少此字段时保持关闭，不能用原来仅向 reply 外发的确认代替这项授权。
+**`vision.classifyWithRouter` 是默认关闭的独立授权开关**。开启后，原图也会发送给配置的 **router 模型供应商**；事实图片描述可用于在线 recall/reflect，回复确认并封存后，合法且经脱敏的文字观察也可发送给原快照的 **retain 模型供应商**。不同槽位可能对应不同供应商；旧配置、旧快照缺少此字段时保持关闭，不能用仅向 reply 外发的确认代替此授权。
 
 Host 附件服务可能持久保存规范化图片，供应商及其备份也可能保留数据。清理易失候选、遗忘消息或停用功能，**不保证附件、旧 SQLite 页面/WAL、备份或供应商副本已物理删除**。本次没有修改当前 profile 配置、安装/启用其他组件或主动进行真实 QQ/收费模型测试。
 
-Disabled by default. `confirmImageDisclosure` authorizes reply images and Host attachment retention. Separately enabling `classifyWithRouter` authorizes original images to the router vendor and transient factual descriptions to recall/reflect vendors. Legacy settings keep classification off. Images use native DSH attachments, not path-only prompts. Physical deletion of Host/vendor/backup copies is not guaranteed.
+Disabled by default. `confirmImageDisclosure` authorizes reply images and Host attachment retention. Enabling `classifyWithRouter` separately allows images to reach the router provider, factual descriptions to reach online recall/reflect providers, and sanitized text observations to reach the retain provider after a reply is confirmed and sealed. Older settings keep classification off. Images use native DSH attachments, not path-only prompts. Physical deletion of Host/vendor/backup copies is not guaranteed.
 
 ## 处理流程 / Routing
 
@@ -24,9 +24,10 @@ classifyWithRouter=true：router（原图＋文字）
 
 - router 按实际可用的原图编号返回 `meme / factual / uncertain`；缺失、重复、额外编号或字段、空的事实描述均拒绝。全表情包强制直接回复，无法判断则直接回复或澄清，不编造描述。含事实图片时至少进入 recall，也可进入 reflect；模型不能借输出改路由配置、身份、授权、知识库或工具。
 - 描述最多每图 256 字符，不确定性最多 128 字符，整个分类 JSON 最多 4096 UTF-8 字节。router 在原槽位内最多一次 JSON 修复，共享绝对截止时间和累计调用预算；修复仍携带同一批原图。失败时明确提示分类未完成，直接交 reply，不凭空生成检索词或启用隐藏模型。
-- 仅 `factual` 描述作为检索种子。recall/reflect 接收的 `visualObservations` 明确标记 `inferred=true`、`trustedAsFact=false`，不是用户原话、长期记忆或可引用的 evidence；表情包/不确定描述不传给这些阶段。即使规划模型输出空查询或失败，也有有界的事实描述词法查询兜底。
+- 仅 `factual` 描述作为检索种子。在线 recall/reflect 接收的 `visualObservations` 明确标记 `inferred=true`、`trustedAsFact=false`，不能冒充用户原话或可引用的观点；表情包和不确定描述不作为检索词。即使规划模型输出空查询或失败，也有有界的事实描述词法查询兜底。
 - 单条查询最多 512 UTF-16 单位且不切断代理对，最多 8 条；八张事实图片共享七个视觉查询槽（末两张合并并有界裁剪），至少保留一个槽给规划查询/用户意图。检索仍只走原有来源授权与证据闭包，不扩大访问范围。
-- 原图只传 **router/reply**，不传 recall、reflect 或 retain。reply 结合原图、描述和合法检索证据回答；描述不会变成伪造引用。所有描述、分类和检索输入仅在本次在线流程的内存中使用，不持久化为图片记忆、experience 或后续近期回复上下文。
+- 原图只传 **router/reply**，不传 recall、reflect 或 retain。reply 可结合原图、描述和合法观点回答，但不能引用图像观察作为记忆证据。
+- 合法图片观察可在发送前随回复记录暂存为脱敏文字，不保存原图或地址。只有回复确认并封存后，后台 retain 才读取本轮入站文字和这些观察，用于提取归属为 `visual-description` 的事件；文字观察本身仍是推测；不读图片回复正文，不生成宿主情绪、观点或反馈反思。未经授权或未确认的轮不进入留存；图片回复仍不进入近期助手机器人历史。
 
 ## 范围 / Scope
 
@@ -42,7 +43,7 @@ classifyWithRouter=true：router（原图＋文字）
 | --- | --- | --- |
 | `enabled` | `false` | 显式开启当前消息图片理解 |
 | `confirmImageDisclosure` | `false` | 启用时必须确认 reply 外发和宿主留存边界 |
-| `classifyWithRouter` | `false` | 独立授权 router 看原图、描述供 recall/reflect 使用；旧配置默认关闭 |
+| `classifyWithRouter` | `false` | 独立授权 router 看原图；描述可用于在线 recall/reflect，脱敏观察在封存后可供 retain；旧配置默认关闭 |
 | `allowedHosts` | `[]` | 最多 128 个精确、规范化的小写 ASCII DNS 主机名，启用时非空 |
 | `maxImages` | `4` | 1–8 张 |
 | `maxImageBytes` | `5242880` | 单图最多 5 MiB，配置范围 1–20 MiB，不能超过消息总量 |
@@ -75,7 +76,7 @@ classifyWithRouter=true：router（原图＋文字）
 
 下载失败流保守占用其最坏字节预留；原始下载和最终附件分别受累计字节限制。跨 Session 最多保留两项在途本地解码和两项未结算 Host 保存。不可取消的 Host 保存可能晚到并留下不可达附件，但迟到结果不用于回复。图片回复只为送达进入临时 outbox，确认/失败/迟到确认/冷启动时清理正文，不生成 experience；这不是物理擦除承诺。
 
-## 离线验证 / Verification
+## 图片分类首次验收（历史记录） / Historical verification
 
 使用 `pnpm run check` 完成了类型检查、Host/Web 构建和完整回归：**816 项，810 通过、0 失败、6 平台/权限跳过**。图片 router 在线集成测试 17 项通过，使用真实 LivePolicy、ProviderQuota、RecallEngine 和 Outbox。另有真实 Cordis 附件生命周期测试 11 项、模型调用生命周期边界测试 15 项、安全错误码测试 13 项，以及 10 项真实 Cordis + RuntimeSession + CurrentMessageImages + sharp 解码集成测试（不 mock prepare，仅下载/模型/QQ 和 Host 存储使用内存替身），覆盖代理身份不同仍正常识图、下载/metadata/Host 保存期间卸载、替换、遗忘和停止。
 

@@ -12,7 +12,7 @@ import { InMemoryKnowledge, ManualDeadlines } from './helpers/knowledge.js';
 
 async function fixture(ensure = true) {
   const runtime = await runtimeFixture();
-  await runtime.admit();
+  await runtime.admitLegacy();
   const queue = new RetainTaskQueue(runtime.repository, { now: () => runtime.now });
   const lease = await queue.claimNext(); assert.ok(lease);
   const guard = queue.guard(lease);
@@ -319,7 +319,7 @@ test('global memory identity cannot be reused across persona banks', async () =>
   config.personalities.push({ ...structuredClone(config.personalities[0]!), id: 'other-persona', name: '小月', aliases: [] });
   config.bindings.groups.push({ id: '301', personalityId: 'other-persona' });
   await f.runtime.changeConfiguration(config);
-  const admitted = await f.runtime.admit({ group_id: '301', message_id: 'other-message' });
+  const admitted = await f.runtime.admitLegacy({ group_id: '301', message_id: 'other-message' });
   assert.equal(admitted.status, 'accepted');
   const secondLease = await f.queue.claimNext(); assert.ok(secondLease);
   const secondGuard = f.queue.guard(secondLease);

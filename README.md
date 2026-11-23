@@ -8,17 +8,17 @@
 
 - router、recall、reflect、retain、reply五槽独立配置；人格覆盖、完整继承、不可变原任务快照及累计预算。
 - Web 插件行配置页：分组编辑连接、人格、绑定、五阶段模型、图片理解、预算与安全；显式保存、revision 冲突保护、只写 secret token。详见[Web 配置页](docs/web-configuration.md)。
-- 默认关闭的[当前消息识图](docs/current-message-vision.md)：精确 HTTPS 图片域名允许列表、有界下载与真实像素验证、Host 原生图片附件；缺少专用计价时有明确预算估算。独立开启 router 分类后，表情包直接 reply，事实图片描述驱动 recall/reflect 检索整理再 reply；不猜测 SnowLuma 本地缓存路径，不将图片或图片回复经验写入长期记忆。Host 附件和供应商可能保留图片，须另行确认。
+- 默认关闭的[当前消息识图](docs/current-message-vision.md)：精确 HTTPS 域名允许列表、有界下载和真实像素验证，在线使用 Host 原生附件。需另开 router 分类才有图片文字观察；图片轮确认成功后仅保留入站文字与合法、脱敏的文字观察供事件提取，不保留图片回复正文，不从图片轮生成宿主观点或情绪。Host 附件和供应商可能保留图片，须另行确认。
 - Native Schemastery配置与secret token；正向OneBot v11 Bearer/身份核验、允许列表、会话串行和字面text发送。允许范围内的任意正常入站消息均可触发回复，不要求名称、别名或 @ 匹配。
-- 独立SQLite控制库/删除日志、跨进程owner、任务lease/checkpoint/重试；unknown不盲目重发，只有确认成功的普通文本回复分段进入experience；图片回复排除。
-- [事实专用长期记忆](docs/pipelines.md)：原子事实/情绪提取、完整证据、时效标记与固定系统时间补全；同群ID或私聊ID范围内归并，原始消息和回复仅为证据，无事实零知识写入。实体/时间索引独立提取，四个固定模板共享事实并以dirty/CAS刷新。
+- 独立 SQLite 控制库和删除日志、跨进程 owner、任务租约和检查点；`unknown` 不重发，按同一回复的原确认窗口封存已确认部分，再启动一轮后台留存。
+- [按轮次留存的长期记忆](docs/pipelines.md)：事件逐条与同 bank、同一会话的候选归并；新轮次不建固定模板，旧任务保留原模板兼容路径。观点引用固定事件版本；在线只读合规观点正文，按关键词、实体和观点时间统一排序，全轮最多 5 条。事件供后台留存、定向反思或观点刷新；仅供历史引用或待刷新的观点不参与排序。
 - proactive-off owned knowledge bank、canonical/hash精确对账、版本激活与物理遗忘；独立向量修复追踪真实在途操作。
 - 根级已观察配置策略日志，覆盖启动/停止交接；各SDK/body/commit边界仍同步核验当前配置与完整闭包。
 - 默认 direct 回复不执行工具；可选 dsh-session 回复支持有界多步 Agent，按人格 `allowedTools` 白名单开放工具（默认空），仍受宿主权限/审批限制，不执行 CQ 代码。直接开放宿主知识工具不经过插件来源过滤，详见[DSH 回复后端](docs/dsh-reply.md)。原创 SVG 与中英文显示资源。
 
 ## 已验证与限制
 
-本轮原子事实改造完整回归 **990项：982通过、2失败、6平台/权限跳过**；类型检查和构建通过。两项失败为临时主题索引合并引用夹具、缺失图片降级断言，用户明确本轮暂不处理，不宣称完整回归全绿。事实提取、归并、模板、固定引用、并发CAS与原生knowledge冷恢复相关测试通过；详见[验证记录](docs/verification.md)。既有验证包含真实SQLite双进程/强杀释放、真实Cordis、真实knowledge公共API/冷重开、loopback网关及Native entry生命周期。实际安装检查使用独立临时home/profile，不改当前GUI；本轮未安装或启用当前profile。
+历次验证的版本、范围和未通过项见[验证记录](docs/verification.md)。既有验证包含 SQLite 双进程与强杀释放、Cordis、knowledge 公共 API 与冷重开、loopback 网关及 Native 入口生命周期，不代表新轮次留存和后台反思的全量验收结果。实际安装检查使用独立临时 home/profile，不改当前 GUI。
 
 不宣称：全历史穷尽摘要、自然语言必真、供应商远端取消、跨整个进程重启的连续速率预算、未观察离线配置历史可还原、整目录旧备份安全恢复、Windows DACL自动认证、OCR/真实模型或当前 profile 的完整浏览器联调已通过。详见[验证记录](docs/verification.md)与[边界说明](docs/open-issues.md)。
 

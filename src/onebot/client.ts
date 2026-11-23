@@ -116,9 +116,13 @@ export interface OneBotClientOptions {
   onEvent?: (event: Readonly<Record<string, unknown>>, identity: ReadyIdentity) => void | Promise<void>;
   onLateSendOutcome?: (result: LateSendOutcome) => void | Promise<void>;
 }
+export type FirstIdentityResult = { readonly state: 'pending' } | { readonly state: 'failed' }
+  | { readonly state: 'verified'; readonly connectionEpoch: string };
 export interface TransportStatus {
   readonly state: ConnectionState;
   readonly identity?: ReadyIdentity;
+  /** One-shot result of the original gateway attempt; reconnects cannot overwrite it. */
+  readonly firstIdentity?: FirstIdentityResult;
   readonly lastError?: TransportErrorCode;
   readonly reconnectAttempt: number;
   readonly pending: number;
@@ -203,6 +207,7 @@ export class OneBotClient {
   private readonly lateTtl: number;
   private state: ConnectionState = 'disabled';
   private readyIdentity: ReadyIdentity | undefined;
+  private firstIdentity: FirstIdentityResult = Object.freeze({ state: 'pending' });
   private connection: Connection | undefined;
   private reconnectCancel: Cancel | undefined;
   private lateExpiryCancel: Cancel | undefined;
@@ -246,10 +251,14 @@ export class OneBotClient {
     reportError(this.options.reportError, 'transport', code);
   }
 
+  private finishFirstIdentity(result: Exclude<FirstIdentityResult, { state: 'pending' }>): void {
+    if (this.firstIdentity.state === 'pending') this.firstIdentity = Object.freeze(result);
+  }
+
   get identity(): ReadyIdentity | undefined { return this.readyIdentity; }
   getStatus(): TransportStatus {
     this.pruneLate();
-    return Object.freeze({ state: this.state,
+    return Object.freeze({ state: this.state, firstIdentity: this.firstIdentity,
       ...(this.readyIdentity ? { identity: this.readyIdentity } : {}),
       ...(this.lastError ? { lastError: this.lastError } : {}),
       reconnectAttempt: this.attempt, pending: this.pending.size,
@@ -318,6 +327,7 @@ export class OneBotClient {
       catch { this.block(connection, 'IDENTITY_MISMATCH'); return; }
       if (selfId !== this.expectedSelfId) { this.block(connection, 'IDENTITY_MISMATCH'); return; }
       this.readyIdentity = Object.freeze({ selfId, connectionEpoch: connection.epoch });
+      this.finishFirstIdentity({ state: 'verified', connectionEpoch: connection.epoch });
       this.state = 'ready'; this.lastError = undefined;
       connection.lastLiveness = this.clock.now();
       connection.stableCancel = this.clock.setTimeout(() => {
@@ -546,12 +556,14 @@ export class OneBotClient {
     this.retire(connection, reason); this.scheduleReconnect(reason);
   }
   private block(connection: Connection, reason: TransportErrorCode): void {
+    this.finishFirstIdentity({ state: 'failed' });
     this.state = 'blocked'; this.note(reason);
     this.reconnectCancel?.(); this.reconnectCancel = undefined;
     this.retire(connection, reason);
   }
   private scheduleReconnect(reason: TransportErrorCode): void {
     if (this.state === 'blocked' || this.state === 'stopping' || this.state === 'stopped') return;
+    this.finishFirstIdentity({ state: 'failed' });
     this.state = 'reconnecting'; this.note(reason);
     const base = Math.min(this.reconnectMax, this.reconnectInitial * 2 ** Math.min(this.attempt++, 30));
     const sample = this.clock.random();

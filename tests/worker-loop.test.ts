@@ -68,7 +68,7 @@ async function replyState(f: Fixture, replyId: string, state: ReplyRecord['state
 }
 // Background-only setups model an already completed online reply, leaving retain queued.
 async function retained(f: Fixture, overrides: Record<string, unknown> = {}): Promise<void> {
-  const admitted = await f.admit(overrides);
+  const admitted = await f.admitLegacy(overrides);
   assert.ok(admitted.status === 'accepted');
   await replyState(f, admitted.replyId, 'completed');
 }
@@ -226,7 +226,9 @@ test('online pressure pauses NEW background claims but active background work do
   } };
   const loop = new WorkerLoop(f.repository, queue, online, retain, derived, undefined, options);
   loop.start(); await scheduler.tick(); assert.equal(leases.length, 1);
-  const liveReply = await reply(f, '2', '301'); await scheduler.tick();
+  const admission = await f.admitLegacy({ message_id: '2', group_id: '301' });
+  assert.ok(admission.status === 'accepted');
+  const liveReply = admission.replyId; await scheduler.tick();
   assert.equal(loop.getStatus().onlineActive, 1); assert.equal(leases.length, 1);
   assert.equal(Object.values(f.repository.read().tasks).filter(task => task.state === 'pending').length, 1);
   onlineHold.resolve(); await settle(); assert.equal(f.repository.read().replies[liveReply]!.state, 'completed');

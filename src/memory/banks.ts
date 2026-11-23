@@ -3,7 +3,7 @@ import { DispatchDeferred } from '../llm/calls.js';
 import { ControlRepository } from '../storage/repository.js';
 import type { ContentGuard } from '../storage/repository.js';
 import { memoryVersionKey } from '../storage/model.js';
-import type { ControlState, ForgetTarget, MemoryVersion, Provenance, WriteIntent } from '../storage/model.js';
+import type { ControlState, DependencyVersion, ForgetTarget, MemoryVersion, Provenance, WriteIntent } from '../storage/model.js';
 import { encodePluginDocument, KnowledgeAdapterError } from './knowledge.js';
 import type { KnowledgeAdapter, PluginDocumentMetadata, ProvisionedBank, ReconciledDocument } from './knowledge.js';
 
@@ -20,7 +20,8 @@ export interface VersionInput {
   eventStart?: number; eventEnd?: number; entities?: string[]; scopeKey?: string; generatedAt?: number;
   fact?: MemoryVersion['fact']; evidence?: MemoryVersion['evidence']; templateIds?: string[]; lastObservedAt?: number;
   replaces?: MemoryVersion['replaces'];
-  expectedTarget?: { memoryId: string; version: number };
+  expectedTarget?: DependencyVersion;
+  event?: MemoryVersion['event']; opinion?: MemoryVersion['opinion']; originReplyId?: string; updatedAt?: number;
 }
 export interface VersionPlan { bankKey: string; memoryId: string; version: number; intentId: string; contentHash: string }
 export function memoryIdFor(bankKey: string, kind: MemoryVersion['kind'], logicalKey: string): string {
@@ -163,12 +164,23 @@ export class BankCoordinator {
 
   async planVersion(input: VersionInput, originalGuard: ContentGuard): Promise<VersionPlan> {
     if (!input.operationKey || !input.memoryId) throw new BankError('invalid-version-identity');
+    if ((input.kind === 'event') !== (input.event !== undefined) || (input.kind === 'opinion') !== (input.opinion !== undefined)
+      || ((input.event || input.opinion) && (input.fact || input.evidence || !input.originReplyId || input.updatedAt === undefined))
+      || (input.event && input.text !== JSON.stringify(input.event)) || (input.opinion && input.text !== input.opinion.text)) {
+      throw new BankError('invalid-round-memory-payload');
+    }
     if ((input.kind === 'observation' || input.kind === 'mental-model') && input.expectedBankRevision === undefined) throw new BankError('derived-revision-required');
     const guard = this.fullGuard(originalGuard, input.provenance);
     this.check(guard);
     return this.repository.transact(guard, draft => {
       const bank = draft.banks[input.bankKey];
       if (!bank || bank.botId !== guard.botId || bank.personalityId !== guard.personalityId || bank.state !== 'ready') throw new BankError('bank-not-ready');
+      if (input.opinion && input.opinion.eventRefs.some(ref => {
+        const key = memoryVersionKey(ref.memoryId, ref.version);
+        const event = draft.memories[key];
+        return !event?.event || event.kind !== 'event' || event.bankKey !== input.bankKey || draft.activeMemory[ref.memoryId] !== key
+          || !guard.provenance.dependencyVersions.some(item => item.memoryId === ref.memoryId && item.version === ref.version);
+      })) throw new BankError('opinion-event-reference-invalid');
       const intentId = `write-${fingerprint([input.bankKey, input.operationKey])}`;
       const existing = draft.intents[intentId];
       const allVersions = Object.values(draft.memories).filter(memory => memory.memoryId === input.memoryId);
@@ -181,11 +193,16 @@ export class BankCoordinator {
         const saved = draft.memories[memoryVersionKey(existing.memoryId, existing.version)];
         if (!saved || saved.kind !== input.kind || saved.templateId !== input.templateId || saved.coveredRevision !== input.coveredRevision
           || saved.scopeKey !== input.scopeKey || (input.generatedAt !== undefined && saved.generatedAt !== input.generatedAt)
-          || existing.expectedBankRevision !== input.expectedBankRevision) throw new BankError('write-intent-conflict');
+          || existing.expectedBankRevision !== input.expectedBankRevision
+          || fingerprint(saved.event ?? null) !== fingerprint(input.event ?? null) || fingerprint(saved.opinion ?? null) !== fingerprint(input.opinion ?? null)
+          || saved.originReplyId !== input.originReplyId) throw new BankError('write-intent-conflict');
         if (existing.memoryId !== input.memoryId || existing.contentHash !== encoded.hash || existing.marker !== encoded.marker
           || fingerprint(existing.provenance) !== fingerprint(encoded.header.provenance)) throw new BankError('write-intent-conflict');
         if (existing.state === 'invalidated' || existing.state === 'cleaned' || existing.text === undefined) throw new BankError('write-intent-not-reusable');
         return { bankKey: input.bankKey, memoryId: input.memoryId, version, intentId, contentHash: encoded.hash };
+      }
+      if (input.kind === 'event' && input.expectedBankRevision !== undefined && bank.revision !== input.expectedBankRevision) {
+        throw new BankError('activation-cas-conflict');
       }
       const activeKey = draft.activeMemory[input.memoryId];
       const active = activeKey ? draft.memories[activeKey] : undefined;
@@ -210,6 +227,10 @@ export class BankCoordinator {
         ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
         ...(input.generatedAt === undefined ? {} : { generatedAt: input.generatedAt }),
         ...(input.fact === undefined ? {} : { fact: structuredClone(input.fact), updatedAt: this.now() }),
+        ...(input.event === undefined ? {} : { event: structuredClone(input.event) }),
+        ...(input.opinion === undefined ? {} : { opinion: structuredClone(input.opinion) }),
+        ...(input.originReplyId === undefined ? {} : { originReplyId: input.originReplyId }),
+        ...(input.updatedAt === undefined ? {} : { updatedAt: input.updatedAt }),
         ...(input.replaces === undefined ? {} : { replaces: structuredClone(input.replaces) }),
         ...(input.evidence === undefined ? {} : { evidence: structuredClone(input.evidence) }),
         ...(input.templateIds === undefined ? {} : { templateIds: [...input.templateIds] }),
@@ -377,11 +398,42 @@ export class BankCoordinator {
       memory.state = 'active'; memory.active = true; memory.stale = false; memory.freshness = 'fresh';
       intent.state = 'active'; draft.activeMemory[plan.memoryId] = memoryVersionKey(plan.memoryId, plan.version);
       bank.revision = next(bank.revision);
-      if (memory.fact) memory.publicationBankRevision = bank.revision;
+      if (memory.fact || memory.event || memory.opinion) memory.publicationBankRevision = bank.revision;
+      if (memory.event && replaced?.event && fingerprint(memory.event) !== fingerprint(replaced.event)) {
+        this.markOpinionRefresh(draft, replaced, memory);
+      }
       return false;
     });
     if (conflict) throw new BankError('activation-cas-conflict');
     if (this.intent(plan).externalWrite === 'settled') this.knowledge.releaseWriteSettlement(plan.intentId);
+  }
+
+  private markOpinionRefresh(draft: ControlState, replaced: MemoryVersion, replacement: MemoryVersion): void {
+    // Equal-content replacements do not invalidate references. A later substantive replacement
+    // still reaches opinions that directly cite an earlier equivalent version of this event.
+    const direct = new Set([memoryVersionKey(replaced.memoryId, replaced.version)]);
+    const chain = new Set(direct);
+    let equivalent = true;
+    let earlier = replaced.replaces;
+    while (earlier) {
+      const key = memoryVersionKey(earlier.memoryId, earlier.version);
+      const previous = draft.memories[key];
+      if (chain.has(key) || !previous?.event || previous.bankKey !== replaced.bankKey) break;
+      chain.add(key);
+      if (equivalent && fingerprint(previous.event) === fingerprint(replaced.event)) direct.add(key);
+      else equivalent = false;
+      earlier = previous.replaces;
+    }
+    for (const item of Object.values(draft.memories)) {
+      const targets = item.freshness === 'pending_refresh' ? chain : direct;
+      if (!item.opinion || !item.active || item.referenceOnly || item.stale || item.tombstoned || item.bankKey !== replacement.bankKey
+        || !item.opinion.eventRefs.some(ref => targets.has(memoryVersionKey(ref.memoryId, ref.version)))) continue;
+      item.freshness = 'pending_refresh';
+      const reply = item.originReplyId ? draft.replies[item.originReplyId] : undefined;
+      const snapshot = reply && draft.snapshots[reply.snapshotId];
+      if (!reply || !snapshot) continue;
+      item.refreshRequested = { target: { memoryId: replacement.memoryId, version: replacement.version }, at: this.now() };
+    }
   }
 
   async reconcileBank(bankKey: string): Promise<{ documents: number; affectedUnknownWrites: number }> {

@@ -5,18 +5,18 @@ import type { GenerateOptions, ImageBlock, LlmRuntime, StreamChunk } from '@deep
 import { STAGES } from '../src/config.js';
 import type { Stage } from '../src/config.js';
 import { StageCaller } from '../src/llm/calls.js';
-import { BankCoordinator, memoryIdFor } from '../src/memory/banks.js';
-import { KnowledgeAdapter } from '../src/memory/knowledge.js';
+import { encodePluginDocument, KnowledgeAdapter } from '../src/memory/knowledge.js';
+import { memoryVersionKey } from '../src/storage/model.js';
+import type { MemoryVersion } from '../src/storage/model.js';
 import { RecallEngine } from '../src/memory/recall.js';
 import type { RecallPlan } from '../src/memory/recall.js';
 import { LivePolicy } from '../src/policy/live.js';
 import { OnlinePipeline } from '../src/runtime/online.js';
 import { Outbox } from '../src/runtime/outbox.js';
 import { ProviderQuota } from '../src/runtime/quota.js';
-import { RetainTaskQueue } from '../src/runtime/tasks.js';
 import type { ImageRoutingDecision } from '../src/vision/routing.js';
 import { runtimeFixture } from './helpers/runtime.js';
-import { InMemoryKnowledge, ManualDeadlines } from './helpers/knowledge.js';
+import { InMemoryKnowledge } from './helpers/knowledge.js';
 
 type RoutedImage = ImageRoutingDecision['images'][number];
 interface Observation {
@@ -93,16 +93,30 @@ async function fixture(options: Options = {}) {
   let memoryId: string | undefined;
   if (options.seed) {
     const admitted = await f.admit({ message_type: 'private', message_id: 'seed', message: [{ type: 'text', data: { text: '小忆 我喜欢红茶' } }] });
-    assert.equal(admitted.status, 'accepted');
-    const queue = new RetainTaskQueue(f.repository, { now: () => f.now });
-    const lease = await queue.claimNext(); assert.ok(lease);
-    const guard = queue.guard(lease); const task = f.repository.read().tasks[lease.taskId]!;
-    const coordinator = new BankCoordinator(f.repository, adapter, { now: () => f.now, schedule: new ManualDeadlines().schedule });
-    await coordinator.ensureBank(task.bankKey, guard);
-    memoryId = memoryIdFor(task.bankKey, 'world', 'visual-tea');
-    const prepared = await coordinator.planVersion({ bankKey: task.bankKey, memoryId, operationKey: 'visual-tea', kind: 'world',
-      text: '用户报告偏好。原话：我喜欢红茶', provenance: guard.provenance, entities: ['qq:200'] }, guard);
-    await coordinator.writeVersion(prepared, guard); await coordinator.activate(prepared, guard);
+    assert.ok(admitted.status === 'accepted' && admitted.replyId);
+    const { bankKey, provenance } = f.repository.read().replies[admitted.replyId]!;
+    const { provisionMarker, personalityId, botId } = f.repository.read().banks[bankKey]!;
+    const bank = await adapter.provisionBank({ bankKey, provisionMarker });
+    const eventRefs = [{ memoryId: 'visual-tea-event', version: 1 }];
+    memoryId = 'visual-tea-opinion';
+    async function seed(id: string, kind: 'event' | 'opinion', text: string) {
+      const closure = { ...provenance, dependencyVersions: kind === 'opinion' ? eventRefs : [] };
+      const doc = encodePluginDocument({ memoryId: id, version: 1, writeIntentId: `intent-${id}`, provenance: closure, text });
+      const docId = `doc-${id}`;
+      service.docs.set(docId, { id: docId, baseId: bank.baseId, title: doc.title, rawText: doc.content, sourceType: 'text',
+        charCount: doc.content.length, chunkCount: 0, createdAt: f.now });
+      const memory: MemoryVersion = { memoryId: id, version: 1, bankKey, botId, personalityId, kind,
+        provenance: closure, docId, text: doc.text, contentHash: doc.hash, writeIntentId: doc.header.writeIntentId,
+        state: 'active', vectorState: 'not_requested', active: true, tombstoned: false, stale: false, freshness: 'fresh',
+        createdAt: f.now, entities: [], ...(kind === 'opinion' ? { opinion: { text: doc.text, opinionAt: f.now, eventRefs } } : {}) };
+      await f.repository.transact({ kind: 'content', fence: f.repository.fence, botId, personalityId, provenance: closure }, draft => {
+        draft.banks[bankKey]!.baseId = bank.baseId; draft.banks[bankKey]!.state = 'ready';
+        const version = memoryVersionKey(id, 1);
+        draft.memories[version] = memory; draft.activeMemory[id] = version;
+      });
+    }
+    await seed(eventRefs[0]!.memoryId, 'event', '我喜欢红茶');
+    await seed(memoryId, 'opinion', '据称“我喜欢红茶”，可能是个人偏好。');
   }
   service.calls.length = 0;
   const admitted = await f.admit({ message_type: 'private', message_id: 'visual', message: [
@@ -116,7 +130,8 @@ async function fixture(options: Options = {}) {
   const prices: { provider: string; model: string }[] = [];
   const reservations: { stage: Stage; provider: string }[] = [];
   const routerOutputs = [...(options.routerOutputs ?? [JSON.stringify((options.classify ?? true) ? decision : { mode: 'chat' })])];
-  const plannerOutputs = [...(options.plannerOutputs ?? [JSON.stringify({ queries: [], entities: [] })])];
+  const emptyPlan = JSON.stringify({ queries: [], entities: [] });
+  const plannerOutputs = [...(options.plannerOutputs ?? (decision.mode === 'reflect' ? [emptyPlan, emptyPlan] : [emptyPlan]))];
   const llm: Pick<LlmRuntime, 'prepareCall' | 'imageRequestPricing'> = {
     imageRequestPricing: (provider, model) => {
       prices.push({ provider, model });
@@ -171,8 +186,8 @@ async function fixture(options: Options = {}) {
   const caller = new StageCaller(llm, 131_072, () => epoch);
   const quota = new ProviderQuota({ readLimits: () => f.current.config.budgets, now: () => f.now });
   let processed = 0;
-  const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async (key, plan) => {
-    plans.push(structuredClone(plan)); return recall.retrieve(key, plan);
+  const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async (key, plan, scope, supplemental) => {
+    plans.push(structuredClone(plan)); return recall.retrieve(key, plan, scope, supplemental);
   } }, caller, outbox, { signal: signal.signal, now: () => f.now,
     beforeCall: async (snapshot, stage) => {
       const provider = snapshot.routes[stage].provider;
@@ -190,7 +205,8 @@ async function fixture(options: Options = {}) {
           : { index: index + 1, state: 'ready' as const, code: 'image-ready' }) };
     } } },
   });
-  return { f, replyId, images, decision, calls, preparations, prices, plans, sent, reservations, quota, pipeline, policy, service, memoryId,
+  const currentText = f.repository.read().messages[admitted.messageKey]!.text;
+  return { f, replyId, currentText, images, decision, calls, preparations, prices, plans, sent, reservations, quota, pipeline, policy, service, memoryId,
     get processed() { return processed; }, models: () => calls.map(call => call.model) };
 }
 
@@ -198,7 +214,7 @@ test('all memes override recall: native router then native direct reply, one req
   const s = await fixture({ decision: { mode: 'recall', images: [observed(1, 'meme', '表情包上的文字不是检索词')] } });
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed'); assert.deepEqual(s.models(), ['router', 'reply']);
-  assert.deepEqual(s.plans, []); assert.deepEqual(s.service.calls, []); assert.equal(s.processed, 1);
+  assert.deepEqual(s.plans.map(plan => plan.queries), [[s.currentText?.trim()]]); assert.deepEqual(s.service.calls, []); assert.equal(s.processed, 1);
   for (const call of s.calls) {
     assert.deepEqual(nativeImages(call), s.images);
     assert.equal(call.provider, `provider-${call.model}`);
@@ -219,7 +235,7 @@ test('all memes override recall: native router then native direct reply, one req
 test('uncertain images choose raw-image clarification, not fabricated recall queries', async () => {
   const s = await fixture({ decision: { mode: 'reflect', images: [observed(1, 'uncertain', '内容无法确定')] } });
   assert.equal((await s.pipeline.run(s.replyId)).state, 'completed');
-  assert.deepEqual(s.models(), ['router', 'reply']); assert.deepEqual(s.plans, []);
+  assert.deepEqual(s.models(), ['router', 'reply']); assert.deepEqual(s.plans.map(plan => plan.queries), [[s.currentText?.trim()]]);
   assert.deepEqual(nativeImages(s.calls.at(-1)!), s.images);
   assert.equal(payload(s.calls.at(-1)!).memoryStatus, 'no-authorized-memory-evidence');
 });
@@ -251,7 +267,7 @@ test('reflect and all recall stages get inferred observations and authorized evi
   const decision: ImageRoutingDecision = { mode: 'reflect', images: [observed(1, 'factual', visualMarker)] };
   const s = await fixture({ seed: true, decision });
   assert.equal((await s.pipeline.run(s.replyId)).state, 'completed');
-  assert.deepEqual(s.models(), ['router', 'recall', 'recall', 'reflect', 'reply']);
+  assert.deepEqual(s.models(), ['router', 'recall', 'recall', 'recall', 'reflect', 'reply']);
   for (const call of s.calls.filter(call => call.model !== 'router')) {
     assertObservation(payload(call), decision.images);
     assert.equal(nativeImages(call).length, call.model === 'reply' ? 1 : 0);
@@ -335,7 +351,7 @@ test('malformed classification gets one bounded image repair, then direct reply 
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed'); assert.deepEqual(s.models(), ['router', 'router', 'reply']);
   assert.ok(result.stageErrors?.includes('router:invalid-structured-output'));
-  assert.deepEqual(s.plans, []); assert.deepEqual(s.service.calls, []);
+  assert.deepEqual(s.plans.map(plan => plan.queries), [[s.currentText?.trim()]]); assert.deepEqual(s.service.calls, []);
   assert.match(s.sent.join(''), /图片分类未完成.*未基于图片描述检索记忆/);
   assert.ok(s.calls.every(call => nativeImages(call).length === 1));
   assert.equal(payload(s.calls.at(-1)!).current?.visualObservations, undefined);
@@ -355,11 +371,14 @@ test('a valid same-router repair can classify factual images and still retrieve 
   assert.ok(payload(s.calls.at(-1)!).evidence?.length);
 });
 
-test('visual descriptions, native attachment refs and reply pixels never enter repository, experience or later recent history', async () => {
+test('only sanitized router descriptions are staged for sealed retain, not attachments, replies or later history', async () => {
   const s = await fixture({ seed: true, decision: { mode: 'reflect', images: [observed(1, 'factual', visualMarker)] } });
   assert.equal((await s.pipeline.run(s.replyId)).state, 'completed');
-  const durable = JSON.stringify(s.f.repository.read());
-  for (const marker of [visualMarker, finalMarker, 'EPHEMERAL_SOURCE_LOCATOR', s.images[0]!.attachment.attachmentId]) {
+  const state = s.f.repository.read();
+  const durable = JSON.stringify(state);
+  assert.deepEqual(state.replies[s.replyId]!.retainVisualDescriptions, [visualMarker]);
+  assert.equal(state.replies[s.replyId]!.retainSeal?.state, 'sealed');
+  for (const marker of [finalMarker, 'EPHEMERAL_SOURCE_LOCATOR', s.images[0]!.attachment.attachmentId]) {
     assert.equal(durable.includes(marker), false);
     assert.equal(JSON.stringify(s.f.control.value).includes(marker), false);
     assert.equal(JSON.stringify(s.f.ledger.value).includes(marker), false);
@@ -385,7 +404,7 @@ test('legacy flag false keeps text-only router and native reply even without ada
   assert.deepEqual(s.prices, []);
   assert.deepEqual(s.reservations.map(item => item.stage), ['router', 'reply']);
   assert.equal(s.sent.join('').includes('未读取'), false);
-  assert.deepEqual(s.plans, []);
+  assert.deepEqual(s.plans.map(plan => plan.queries), [[s.currentText?.trim()]]);
 });
 
 test('unsupported image-router preflight is router-specific and directly replies with original images, without classification', async () => {
@@ -396,7 +415,7 @@ test('unsupported image-router preflight is router-specific and directly replies
   assert.ok(result.stageErrors?.includes('router:image-capability-unavailable'));
   assert.equal(result.stageErrors?.some(code => code.startsWith('reply:image:')), false);
   assert.equal(s.processed, 1); assert.deepEqual(nativeImages(s.calls[0]!), s.images);
-  assert.deepEqual(s.plans, []); assert.equal(payload(s.calls[0]!).current?.visualObservations, undefined);
+  assert.deepEqual(s.plans.map(plan => plan.queries), [[s.currentText?.trim()]]); assert.equal(payload(s.calls[0]!).current?.visualObservations, undefined);
   assert.match(s.sent.join(''), /图片分类未完成/);
   assert.deepEqual(s.prices, []);
 });

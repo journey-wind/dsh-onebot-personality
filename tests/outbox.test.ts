@@ -40,9 +40,18 @@ function deferred<T>() {
 }
 async function setup(input: Record<string, unknown> = {}) {
   const fixture = await runtimeFixture(input);
+  // This suite covers persisted legacy per-segment experience mechanics; new rounds are covered by round-seal.test.ts.
   const admitted = await fixture.admit({ message: [{ type: 'text', data: { text: '小忆 please answer' } }] });
   if (admitted.status !== 'accepted' || !admitted.replyId) throw new Error('expected reply admission');
-  const replyId = admitted.replyId;
+  const initial = fixture.repository.read().replies[admitted.replyId]!;
+  const { retainMode: _retainMode, ...legacy } = initial;
+  const replyId = 'fixture-pre-upgrade-reply';
+  const bank = fixture.repository.read().banks[initial.bankKey]!;
+  await fixture.repository.transact({ kind: 'content', fence: fixture.repository.fence, botId: bank.botId,
+    personalityId: bank.personalityId, provenance: initial.provenance }, draft => {
+    draft.replies[initial.replyId]!.state = 'cancelled';
+    draft.replies[replyId] = { ...legacy, replyId };
+  });
   const transport = new FakeTransport(fixture);
   const authorizationCalls: { reply: ReplyRecord; force: boolean }[] = [];
   let live = true;

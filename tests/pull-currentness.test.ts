@@ -20,7 +20,7 @@ test('reference reader caches direct immutable values and changes a nonsensitive
 });
 
 test('queued microtask invalidation after async authorization blocks body serialization and even SDK preparation', async () => {
-  const f = await runtimeFixture(); await f.admit();
+  const f = await runtimeFixture(); await f.admitLegacy();
   const task = Object.values(f.repository.read().tasks)[0]!;
   const snapshot = materializeSnapshot(f.repository.read().snapshots[task.snapshotId]);
   let valid = true; let prepared = 0; let bodyReads = 0;
@@ -35,7 +35,7 @@ test('queued microtask invalidation after async authorization blocks body serial
 });
 
 test('queued capacity callback cannot claim a task after authoritative root invalidation before its transaction', async () => {
-  const f = await runtimeFixture(); await f.admit(); let valid = true; let finish!: () => void;
+  const f = await runtimeFixture(); await f.admitLegacy(); let valid = true; let finish!: () => void;
   const held = new Promise<void>(resolve => { finish = resolve; }); let entered = false;
   const original = f.control.set.bind(f.control);
   f.control.set = async state => { if (!entered) { entered = true; await held; } await original(state); };

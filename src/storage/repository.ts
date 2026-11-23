@@ -116,10 +116,12 @@ export function projectLedgerEntry(state: ControlState, entry: LedgerEntry): voi
     memory.tombstoned = forget || memory.tombstoned;
     memory.state = 'invalidated';
     memory.stale = true;
+    delete memory.refreshRequested;
     if (state.activeMemory[memory.memoryId] === memoryVersionKey(memory.memoryId, memory.version)) delete state.activeMemory[memory.memoryId];
     if (forget) {
       delete memory.text;
       delete memory.fact; delete memory.evidence;
+      delete memory.event; delete memory.opinion;
       memory.entities = [];
       delete memory.eventStart;
       delete memory.eventEnd;
@@ -152,6 +154,8 @@ export function projectLedgerEntry(state: ControlState, entry: LedgerEntry): voi
     if (!affected(reply.provenance, target)) continue;
     if (reply.state !== 'completed' && reply.state !== 'partial' && reply.state !== 'unknown') reply.state = 'cancelled';
     reply.cancellationCode = forget ? 'forgotten-dependency' : 'revoked-dependency';
+    delete reply.retainVisualDescriptions;
+    delete reply.reflectionCandidates;
   }
   for (const segment of Object.values(state.segments)) {
     if (!affected(segment.provenance, target)) continue;
@@ -203,7 +207,13 @@ function recoverTransient(state: ControlState, ownerId: string, now: number): vo
   for (const segment of Object.values(state.segments)) {
     // No online replay after restart. Never preserve image-derived output as durable experience/history.
     if (state.replies[segment.replyId]?.imageInput || state.replies[segment.replyId]?.mergedImageInput) delete segment.text;
-    delete segment.awaitingConfirmationUntil; // Late receipts are connection-local, and never replayed across owners.
+    if (state.replies[segment.replyId]?.retainMode !== 'round') {
+      delete segment.awaitingConfirmationUntil; // Legacy late receipt work is connection-local.
+    }
+    // The new round retains its original deadline as metadata, but not the unconfirmed body.
+    if (state.replies[segment.replyId]?.retainMode === 'round' && (segment.state === 'sending' || segment.state === 'unknown')) {
+      delete segment.text;
+    }
     if (segment.state === 'sending') {
       segment.state = 'unknown';
       segment.errorCode = 'restart-after-possible-submit';
@@ -276,7 +286,8 @@ function assertGuardedChanges(before: ControlState, draft: ControlState, guard: 
     }
     if (old && (task.kind !== old.kind || task.bankKey !== old.bankKey || task.snapshotId !== old.snapshotId
       || task.routeFingerprint !== old.routeFingerprint || task.messageKey !== old.messageKey || task.segmentId !== old.segmentId
-      || task.templateId !== old.templateId || task.scopeKey !== old.scopeKey)) {
+      || task.templateId !== old.templateId || task.scopeKey !== old.scopeKey || task.replyId !== old.replyId
+      || fingerprint(task.refreshTarget ?? null) !== fingerprint(old.refreshTarget ?? null))) {
       throw new StorageError('task-identity-and-route-are-immutable');
     }
     if (old && (task.leaseToken < old.leaseToken || task.attemptCount < old.attemptCount || task.retryCount < old.retryCount
@@ -293,7 +304,12 @@ function assertGuardedChanges(before: ControlState, draft: ControlState, guard: 
       || (memory.eventStart !== undefined && memory.eventStart !== old.eventStart)
       || (memory.eventEnd !== undefined && memory.eventEnd !== old.eventEnd)
       || (memory.fact !== undefined && fingerprint(memory.fact) !== fingerprint(old.fact))
-      || (memory.evidence !== undefined && fingerprint(memory.evidence) !== fingerprint(old.evidence))) check(memory.provenance);
+      || (memory.evidence !== undefined && fingerprint(memory.evidence) !== fingerprint(old.evidence))
+      || (memory.event !== undefined && fingerprint(memory.event) !== fingerprint(old.event ?? null))
+      || (memory.opinion !== undefined && fingerprint(memory.opinion) !== fingerprint(old.opinion ?? null))) check(memory.provenance);
+    if (old && ((old.event && memory.event && fingerprint(old.event) !== fingerprint(memory.event))
+      || (old.opinion && memory.opinion && fingerprint(old.opinion) !== fingerprint(memory.opinion))
+      || old.originReplyId !== memory.originReplyId)) throw new StorageError('memory-version-payload-is-immutable');
   }
   for (const [intentId, intent] of Object.entries(draft.intents)) {
     const old = before.intents[intentId];
@@ -339,13 +355,28 @@ function assertGuardedChanges(before: ControlState, draft: ControlState, guard: 
     if (old?.mergedInto && reply.mergedInto !== old.mergedInto) throw new StorageError('reply-merge-is-immutable');
     if (old?.inputMessageKeys && fingerprint(reply.inputMessageKeys) !== fingerprint(old.inputMessageKeys)) throw new StorageError('reply-inputs-are-immutable');
     if (old?.mergedImageInput && !reply.mergedImageInput) throw new StorageError('reply-image-input-is-immutable');
+    if (old && (old.retainMode !== reply.retainMode || (old.retainSeal && fingerprint(old.retainSeal) !== fingerprint(reply.retainSeal ?? null)))) {
+      throw new StorageError('reply-retain-identity-is-immutable');
+    }
+    if ((reply.retainSeal?.state === 'sealed' && !old?.retainSeal)
+      || (reply.retainVisualDescriptions !== undefined && fingerprint(reply.retainVisualDescriptions) !== fingerprint(old?.retainVisualDescriptions ?? null))
+      || (reply.reflectionCandidates !== undefined && fingerprint(reply.reflectionCandidates) !== fingerprint(old?.reflectionCandidates ?? null))) check(reply.provenance);
     if (reply.inputMessageKeys && !old?.inputMessageKeys) check(reply.provenance);
     if (!old || fingerprint(old.provenance) !== fingerprint(reply.provenance) || (reply.outputHash !== undefined && reply.outputHash !== old.outputHash)) check(reply.provenance);
   }
   for (const [segmentId, segment] of Object.entries(draft.segments)) {
     const old = before.segments[segmentId];
     if (!old || (segment.text !== undefined && segment.text !== old.text)
+      || (segment.roundConfirmed && !old.roundConfirmed)
       || (segment.state === 'sending' && old.state !== 'sending')) check(segment.provenance);
+    if (old?.roundConfirmed && (segment.roundConfirmed !== true || segment.state !== 'succeeded'
+      || segment.confirmedAt !== old.confirmedAt || segment.qqMessageId !== old.qqMessageId)) {
+      throw new StorageError('round-confirmation-is-immutable');
+    }
+    if (draft.replies[segment.replyId]?.retainMode === 'round' && old?.awaitingConfirmationUntil !== undefined
+      && (segment.awaitingConfirmationUntil === undefined || segment.awaitingConfirmationUntil > old.awaitingConfirmationUntil)) {
+      throw new StorageError('round-confirmation-window-cannot-extend');
+    }
   }
 }
 
@@ -361,6 +392,18 @@ export function validateControlInvariants(state: ControlState): void {
     if (task.taskId !== taskId || !state.snapshots[task.snapshotId] || !state.banks[task.bankKey]
       || (task.messageKey !== undefined && !state.messages[task.messageKey])
       || (task.segmentId !== undefined && !state.segments[task.segmentId])) throw new StorageError('task-reference-invalid');
+    if (task.kind === 'round-retain' || task.kind === 'opinion-refresh') {
+      const reply = task.replyId && state.replies[task.replyId];
+      if (!reply || reply.retainMode !== 'round' || reply.retainSeal?.state !== 'sealed'
+        || reply.bankKey !== task.bankKey || reply.snapshotId !== task.snapshotId || task.segmentId || task.messageKey
+        || (task.kind === 'round-retain' && task.refreshTarget)) throw new StorageError('round-task-reference-invalid');
+      if (task.kind === 'opinion-refresh') {
+        const target = task.refreshTarget && state.memories[memoryVersionKey(task.refreshTarget.memoryId, task.refreshTarget.version)];
+        if (!target || target.kind !== 'opinion' || target.originReplyId !== reply.replyId || target.bankKey !== task.bankKey) {
+          throw new StorageError('opinion-refresh-reference-invalid');
+        }
+      }
+    }
   }
   for (const [versionKey, memory] of Object.entries(state.memories)) {
     if (memoryVersionKey(memory.memoryId, memory.version) !== versionKey || !state.banks[memory.bankKey]) throw new StorageError('memory-reference-invalid');
@@ -419,12 +462,15 @@ export function validateControlInvariants(state: ControlState): void {
     if (Object.values(state.messages).some(message => messageAffected(message.sourceRef.sourceId, message.sourceRef.sourceEpoch, message.key, task.target)
       && (message.text !== undefined || message.sanitizedEventJson !== undefined))
       || Object.values(state.memories).some(memory => affected(memory.provenance, task.target)
-        && (memory.text !== undefined || memory.fact !== undefined || memory.evidence !== undefined || memory.active || memory.entities.length > 0 || memory.eventStart !== undefined || memory.eventEnd !== undefined))
+        && (memory.text !== undefined || memory.fact !== undefined || memory.evidence !== undefined || memory.event !== undefined
+          || memory.opinion !== undefined || memory.active || memory.entities.length > 0 || memory.eventStart !== undefined || memory.eventEnd !== undefined))
+      || Object.values(state.replies).some(reply => affected(reply.provenance, task.target)
+        && (reply.retainVisualDescriptions !== undefined || reply.reflectionCandidates !== undefined))
       || Object.values(state.segments).some(segment => affected(segment.provenance, task.target) && segment.text !== undefined)
       || Object.values(state.tasks).some(work => affected(work.provenance, task.target)
         && ((work.checkpoint.facts?.length ?? 0) > 0 || work.checkpoint.derived !== undefined
           || work.checkpoint.evidence !== undefined || work.checkpoint.factBatch !== undefined
-          || work.checkpoint.derivedFacts !== undefined || work.checkpoint.derivedEvidence !== undefined))) {
+          || work.checkpoint.derivedFacts !== undefined || work.checkpoint.derivedEvidence !== undefined || work.checkpoint.round !== undefined))) {
       throw new StorageError('local-forgotten-body-remains');
     }
   }
@@ -557,7 +603,7 @@ export class ControlRepository {
           assertChatMetadata(state, row);
           if (!permitted(state.messages[row.messageKey!]!, row.provenance)) deleteIds.push(row.id);
         }
-        const owners = workOwners(state, now);
+        const owners = workOwners(state, now, true);
         const stale: string[] = [];
         for (const body of chat.staged((id, provenance) => {
           const work = owners.get(id);
@@ -840,10 +886,10 @@ export class ControlRepository {
       draft.revision = safeIncrement(draft.revision);
       const now = this.now();
       if (this.chat) for (const segment of Object.values(draft.segments)) {
-        if (segment.state === 'unknown') delete segment.awaitingConfirmationUntil;
+        if (segment.state === 'unknown' && draft.replies[segment.replyId]?.retainMode !== 'round') delete segment.awaitingConfirmationUntil;
       }
       const work = this.chat ? projectChatWork(this.current, draft, now, (message, provenance) =>
-        startupChatAuthority(draft, message, provenance)) : {};
+        startupChatAuthority(draft, message, provenance), undefined, [], true) : {};
       try {
         await this.persist(checkedControl(draft), work);
         this.current = freezeDeep(draft);

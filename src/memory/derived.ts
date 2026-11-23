@@ -3,6 +3,7 @@ import type { StageCaller } from '../llm/calls.js';
 import { fingerprint } from '../llm/routes.js';
 import type { ConfigSnapshot } from '../llm/routes.js';
 import { RuntimeError } from '../runtime/configuration.js';
+import { pendingQueueOccupancy } from '../runtime/round-seal.js';
 import { materializeSnapshot } from '../runtime/snapshots.js';
 import { RetainTaskQueue } from '../runtime/tasks.js';
 import type { TaskLease } from '../runtime/tasks.js';
@@ -116,7 +117,7 @@ export class DerivedManager {
     const previous = row.pendingTaskId ? draft.tasks[row.pendingTaskId] : undefined;
     if (previous && !['done', 'cancelled'].includes(previous.state)) return false;
     const snapshot = draft.snapshots[row.snapshotId]!;
-    if (Object.values(draft.tasks).filter(task => !['done', 'cancelled', 'dead-letter'].includes(task.state)).length >= snapshot.budgets.maxPendingTasks) return false;
+    if (pendingQueueOccupancy(draft) >= snapshot.budgets.maxPendingTasks) return false;
     const taskId = `derived-${fingerprint([row.key, row.snapshotId, row.dirtyRevision])}`;
     if (draft.tasks[taskId]) return false;
     draft.tasks[taskId] = { taskId, kind: row.templateId === 'observation' ? 'observation' : 'mental-model',

@@ -69,7 +69,7 @@ async function fixture(input: Record<string, unknown> = {}, inlineWatch = false,
   let current = f.current; let scopeLive = true;
   const scheduler = new Scheduler(f); const external = new AbortController(); const knowledge = new Knowledge();
   let transport: Transport | undefined; let notify: (() => void) | undefined; let unwatch = 0;
-  let llmClosed = 0; const calls: string[] = []; let output = 'hello'; let retainFacts = false;
+  let llmClosed = 0; const calls: string[] = []; let output = 'hello'; let retainEvent = false;
   let onModel: ((model: string) => void | Promise<void>) | undefined;
   const llm: Pick<LlmRuntime, 'prepareCall'> & { close(): void } = {
     close() { llmClosed++; },
@@ -79,10 +79,9 @@ async function fixture(input: Record<string, unknown> = {}, inlineWatch = false,
         calls.push(config.model); await onModel?.(config.model);
         const messages = options.messages as unknown as { content: { text: string }[] }[];
         const payload = JSON.parse(messages[0]!.content[0]!.text); const input = payload.task ?? payload;
-        const retainOutput = !retainFacts ? [] : input.facts ? { indexes: input.facts.map((_: unknown, index: number) => ({ index,
-          eventTime: { expression: '', precision: 'unknown', ambiguous: true }, entities: [], relations: [] })) }
-          : [{ summary: '用户报告一条普通陈述', confidence: 'reported', inferred: false, timeliness: 'long-lived',
-            support: [{ evidenceId: null, quote: input.evidence[0].message }], opposition: [] }];
+        const retainOutput = { events: retainEvent ? [{ input: 1, event: { topic: '陈述', description: '用户报告一条普通陈述',
+          status: 'occurred', attribution: 'user-report', people: [], confidence: 'reported', inferred: false,
+          timeliness: 'long-lived' } }] : [], opinion: null };
         const text = config.model === 'router' ? JSON.stringify({ items: (input.items as { id: string; contextOnly?: true }[])
           .filter(item => !item.contextOnly).map(({ id }) => id === 'm1'
             ? { id, mode: 'chat', topic: 'greeting' } : { id, mode: 'unrelated' }) })
@@ -109,7 +108,7 @@ async function fixture(input: Record<string, unknown> = {}, inlineWatch = false,
     setCurrent(value: CurrentConfiguration) { current = value; },
     replaceSilently() { current = { config: structuredClone(current.config), revision: current.revision }; },
     invalidateScope() { scopeLive = false; },
-    enableRetainFacts() { retainFacts = true; },
+    enableRetainEvent() { retainEvent = true; },
     setOutput(value: string) { output = value; }, setModelHook(value: typeof onModel) { onModel = value; },
     notify() { assert.ok(notify); notify(); },
     get unwatch() { return unwatch; }, get llmClosed() { return llmClosed; } };
@@ -136,14 +135,14 @@ test('session starts router only after five seconds without new messages', async
   assert.deepEqual(s.calls, ['router', 'reply']); assert.deepEqual(s.transport.sent, ['hello']);
 });
 
-test('owned session connects only on start, normalizes/commits ingress then runs online and confirmed experience', async () => {
+test('owned session connects only on start, commits ingress, sends a reply and seals one round', async () => {
   const s = await fixture(); await s.session.start(); assert.equal(s.transport.started, 1);
   await s.transport.event('ordinary hello');
   assert.equal(Object.keys(s.f.control.get().messages).length, 1);
   assert.deepEqual(s.calls, []); assert.equal(s.transport.sent.length, 0);
   await s.scheduler.tick();
   assert.deepEqual(s.calls, ['router', 'reply']); assert.deepEqual(s.transport.sent, ['hello']);
-  assert.equal(Object.values(s.f.control.get().tasks).filter(task => task.kind === 'experience').length, 1);
+  assert.deepEqual(Object.values(s.f.control.get().tasks).map(task => task.kind), ['round-retain']);
   await s.session.stop();
   assert.equal(s.scheduler.pending.size, 0); assert.equal(s.transport.disposed, 1); assert.equal(s.unwatch, 1);
   assert.equal(s.knowledge.closed, 0); assert.equal(s.llmClosed, 0); assert.equal(s.f.repository.getHealth().state, 'ready');
@@ -158,7 +157,7 @@ test('session forwards the response logger to its shared online and retain calle
   assert.deepEqual(rows, [['router', '{"items":[{"id":"m1","mode":"chat","topic":"greeting"}]}'], ['reply', 'hello']]);
   assert.deepEqual(s.transport.sent, ['hello']);
   for (let i = 0; i < 8 && !rows.some(([stage]) => stage === 'retain'); i++) await s.scheduler.tick();
-  assert.ok(rows.some(([stage, output]) => stage === 'retain' && output === '[]'));
+  assert.ok(rows.some(([stage, output]) => stage === 'retain' && output === '{"events":[],"opinion":null}'));
   assert.equal(rows.length, s.calls.length, 'one response log per actual completed model call');
 });
 
@@ -286,20 +285,18 @@ test('internal scheduler stop cancels coordinator deadline timers but retains un
   const s = await fixture(); let entered = false; let finish!: () => void;
   const held = new Promise<void>(resolve => { finish = resolve; });
   s.knowledge.beforeAdd = async () => { entered = true; await held; };
-  s.enableRetainFacts();
+  s.enableRetainEvent();
   await s.session.start(); await s.transport.event('ordinary statement');
-  // Isolate coordinator shutdown after online completion; ordinary messages now also queue a reply.
-  await s.f.repository.transact({ kind: 'metadata', fence: s.f.repository.fence }, draft => {
-    for (const reply of Object.values(draft.replies)) reply.state = 'completed';
-  });
+  await s.scheduler.tick(); // Retention may start only after the confirmed reply seals the round.
+  assert.deepEqual(s.transport.sent, ['hello']);
   for (let i = 0; i < 8 && !entered; i++) await s.scheduler.tick();
   assert.equal(entered, true);
   assert.ok(Object.values(s.f.control.get().intents).some(intent => intent.externalWrite === 'in_flight'));
   s.scheduler.fail = true; await s.scheduler.tick(); await s.session.stop();
   assert.equal(s.session.getStatus().phase, 'stopped'); assert.equal(s.scheduler.pending.size, 0); assert.equal(s.unwatch, 1);
   assert.ok(Object.values(s.f.control.get().intents).every(intent => intent.externalWrite === 'unknown'));
-  assert.ok(s.calls.length > 0 && s.calls.every(stage => stage === 'retain'));
-  assert.equal(s.transport.sent.length, 0);
+  assert.deepEqual(s.calls, ['router', 'reply', 'retain']);
+  assert.equal(s.transport.sent.length, 1);
   finish();
   for (let i = 0; i < 400; i++) await Promise.resolve();
   assert.equal(Object.keys(s.f.control.get().activeMemory).length, 0);

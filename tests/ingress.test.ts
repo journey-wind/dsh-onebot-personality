@@ -4,18 +4,18 @@ import { runtimeFixture } from './helpers/runtime.js';
 
 const text = (value: string) => [{ type: 'text', data: { text: value } }];
 
-test('ordinary allowed group durably queues both retain and reply without a name, alias or at', async () => {
+test('ordinary allowed group durably queues one round reply without an early retain task or name, alias or at', async () => {
   const f = await runtimeFixture();
   const result = await f.admit();
   assert.equal(result.status, 'accepted');
   const state = f.repository.read();
   assert.equal(Object.keys(state.messages).length, 1);
   assert.equal(Object.keys(state.snapshots).length, 1);
-  assert.equal(Object.keys(state.tasks).length, 1);
+  assert.equal(Object.keys(state.tasks).length, 0);
   assert.equal(Object.keys(state.replies).length, 1);
   assert.ok(result.status === 'accepted' && result.replyId);
   assert.equal(state.replies[result.replyId]!.messageKey, result.messageKey);
-  assert.equal(Object.values(state.tasks)[0]!.stage, 'ingress_committed');
+  assert.equal(state.replies[result.replyId]!.retainMode, 'round');
   // resolveRoutes only resolves host metadata; it is not an online chat-model call.
   assert.equal(f.routeCalls, 1);
 });
@@ -62,7 +62,7 @@ test('duplicate messages do not pay routes twice or create a second reply; confl
   assert.equal(f.routeCalls, 1);
   await assert.rejects(f.admit({ message: text('CONFLICT_SECRET') }), /idempotency-conflict/);
   const state = f.repository.read();
-  assert.equal(Object.keys(state.tasks).length, 1);
+  assert.equal(Object.keys(state.tasks).length, 0);
   assert.equal(Object.keys(state.replies).length, 1);
   assert.equal(Object.values(state.messages)[0]!.text, 'ordinary message');
   assert.equal(Object.values(state.ingressConflicts)[0]!.count, 1);
@@ -134,7 +134,8 @@ test('source reallow opens a new epoch and never revives quarantined old message
   next.allow.groupIds = [];
   await f.changeConfiguration(next);
   assert.equal(f.repository.read().messages[oldMessage.key]!.state, 'quarantined');
-  assert.equal(Object.values(f.repository.read().tasks)[0]!.state, 'cancelled');
+  assert.equal(Object.values(f.repository.read().replies)[0]!.state, 'cancelled');
+  assert.deepEqual(f.repository.read().tasks, {});
   const back = structuredClone(f.current.config);
   back.allow.groupIds = ['300'];
   await f.changeConfiguration(back);

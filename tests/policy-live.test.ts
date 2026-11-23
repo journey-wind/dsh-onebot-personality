@@ -8,6 +8,7 @@ import { OneBotClient } from '../src/onebot/client.js';
 import type { OneBotSocket, VerifiedMember } from '../src/onebot/client.js';
 import { LivePolicy } from '../src/policy/live.js';
 import { bankKeyFor, sourceIdFor } from '../src/runtime/ingress.js';
+import { Outbox } from '../src/runtime/outbox.js';
 import { memoryVersionKey } from '../src/storage/model.js';
 import type { MemoryVersion, MessageRecord, Provenance, ReplyRecord } from '../src/storage/model.js';
 import { runtimeFixture } from './helpers/runtime.js';
@@ -376,6 +377,57 @@ test('dependency active-version replacement invalidates old guards without a sou
   await assert.rejects(policy.authorizeReply(withDependency(currentReply(f, key), memory), true));
 });
 
+test('background retain authorization requires a sealed round and checks candidate sources and membership live', async () => {
+  const { f, group, privateOwn, memories } = await fourSources();
+  const { policy, gateway } = policyFor(f);
+  const extra = (memory: MemoryVersion): Provenance => ({ ...memory.provenance,
+    dependencyVersions: [{ memoryId: memory.memoryId, version: memory.version }] });
+  const open = currentReply(f, group);
+  await assert.rejects(policy.authorizeRetainInputs(open, extra(memories.group)), /live-authorization-invalid/u);
+  const identity = { selfId: '100', connectionEpoch: 'fixture-send' };
+  let sequence = 0;
+  const outbox = new Outbox(f.repository, { identity, prepareTextSend: () => {
+    const id = ++sequence;
+    return { echo: `confirmed-${id}`, connectionEpoch: identity.connectionEpoch,
+      submit: async () => ({ state: 'succeeded', messageId: `confirmed-segment-${id}` }) };
+  } }, {
+    readConfiguration: () => f.current, now: () => f.now,
+    authorizeReply: (reply, force) => policy.authorizeReply(reply, force), authorizeRoundRetain: reply => policy.authorizeRoundRetain(reply),
+  });
+  for (const key of [group, privateOwn]) {
+    const reply = currentReply(f, key);
+    await outbox.prepare(reply.replyId, 'fixture output', reply.provenance);
+    assert.equal((await outbox.send(reply.replyId)).retainSeal?.state, 'sealed');
+  }
+  await f.repository.transact({ kind: 'content', fence: f.repository.fence, botId: '100', personalityId: memories.group.personalityId,
+    provenance: memories.group.provenance }, draft => {
+    draft.memories[memoryVersionKey(memories.group.memoryId, 1)]!.freshness = 'pending_refresh';
+    draft.memories[memoryVersionKey(memories.group.memoryId, 1)]!.referenceOnly = true;
+  });
+  const sealedGroup = currentReply(f, group);
+  const sealedPrivate = currentReply(f, privateOwn);
+  f.advance(120_000);
+  await f.changeConfiguration(f.current.config);
+  await assert.rejects(policy.authorizeRoundRetain(sealedGroup), /live-authorization-invalid/u);
+  await assert.rejects(policy.authorizeRetainInputs(sealedGroup, extra(memories.privateOwn)), /live-authorization-invalid/u);
+  await assert.rejects(policy.authorizeRetainInputs(sealedGroup, extra(memories.otherGroup)), /live-authorization-invalid/u);
+  const groupGuard = await policy.authorizeRetainInputs(sealedGroup, extra(memories.group));
+  assert.equal(groupGuard.validateLive?.(), true);
+  assert.deepEqual(groupGuard.provenance.dependencyVersions, [{ memoryId: memories.group.memoryId, version: 1 }]);
+  await assert.rejects(policy.authorizeRetainInputs(sealedPrivate, extra(memories.privateOther)), /live-authorization-invalid/u);
+  assert.equal(gateway.memberActions.length, 0, 'only groups in requested closure can be queried');
+  const privateGuard = await policy.authorizeRetainInputs(sealedPrivate, extra(memories.group));
+  assert.equal(privateGuard.validateLive?.(), true);
+  assert.equal(gateway.memberActions.length, 1);
+  assert.equal(gateway.memberActions[0]!.params.no_cache, true);
+  const keys = new Set([...sealedPrivate.provenance.messageKeys, ...memories.group.provenance.messageKeys]);
+  assert.deepEqual(new Set(privateGuard.provenance.messageKeys), keys);
+  policy.invalidateMembers('300', '200');
+  assert.equal(privateGuard.validateLive?.(), false);
+  gateway.memberReply = () => ({ status: 'failed', retcode: 100, data: null });
+  await assert.rejects(policy.authorizeRetainInputs(sealedPrivate, extra(memories.group)), /live-authorization-invalid/u);
+});
+
 test('candidate authorization precedes body reads; empty docs perform zero knowledge service I/O', async () => {
   const { f, group, memories } = await fourSources();
   const { policy } = policyFor(f);
@@ -431,7 +483,7 @@ test('candidate authorization precedes body reads; empty docs perform zero knowl
   assert.throws(() => policy.authorizeDocuments(scope, [doc.docId], [doc]));
 });
 
-test('recent window uses committed pending-retain inbound, filters private-derived bot history and wrong binding', async () => {
+test('recent window includes committed inbound before round retention and filters private-derived bot history and wrong binding', async () => {
   const f = await runtimeFixture({ personalities: [{ id: 'assistant-main', name: '小忆', systemPrompt: 'main', visibility: 'fully-shared' }],
     security: { confirmSharedPrivateToGroups: true }, budgets: { recentMessages: 100 } });
   const old = await admit(f, { message_id: 'old-group', message: text('小忆 public inbound still pending retain') });
@@ -449,10 +501,8 @@ test('recent window uses committed pending-retain inbound, filters private-deriv
   await f.repository.transact({ kind: 'content', fence: f.repository.fence, botId: '100', personalityId: 'assistant-main', provenance }, draft => {
     draft.replies[oldReply.replyId]!.state = 'completed';
     const segment = draft.segments['old-success']!;
-    Object.assign(segment, { state: 'succeeded', qqMessageId: 'confirmed-bot-message', confirmedAt: f.now, experienceTaskId: 'history-experience' });
-    const retain = Object.values(draft.tasks).find(task => task.messageKey === old)!;
-    const { messageKey: _messageKey, ...base } = retain;
-    draft.tasks['history-experience'] = { ...base, taskId: 'history-experience', kind: 'experience', segmentId: segment.segmentId, provenance };
+    Object.assign(segment, { state: 'succeeded', qqMessageId: 'confirmed-bot-message', confirmedAt: f.now,
+      awaitingConfirmationUntil: f.now + 1000, roundConfirmed: true });
   });
   const { policy } = policyFor(f);
   const sharedCurrent = await admit(f, { message_id: 'shared-current' });

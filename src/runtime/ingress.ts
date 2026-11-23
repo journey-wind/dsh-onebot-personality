@@ -9,12 +9,13 @@ import { ControlRepository } from '../storage/repository.js';
 import type { ControlState, Provenance } from '../storage/model.js';
 import { RuntimeError } from './configuration.js';
 import type { ConfigurationReader } from './configuration.js';
+import { pendingQueueOccupancy } from './round-seal.js';
 
 export interface VerifiedIdentity { readonly selfId: string; readonly connectionEpoch: string }
 export type IngressResult =
   | { status: 'ignored'; code: string }
   | { status: 'duplicate'; messageKey: string }
-  | { status: 'accepted'; messageKey: string; retainTaskId: string; replyId: string };
+  | { status: 'accepted'; messageKey: string; replyId: string };
 export interface IngressDependencies {
   readConfiguration: ConfigurationReader;
   readIdentity: () => VerifiedIdentity | undefined;
@@ -39,11 +40,8 @@ export function inboxBytes(state: Readonly<ControlState>): number {
   return Object.values(state.messages).reduce((sum, message) => sum
     + Buffer.byteLength(message.text ?? '', 'utf8') + Buffer.byteLength(message.sanitizedEventJson ?? '', 'utf8'), 0);
 }
-function pendingCount(state: Readonly<ControlState>): number {
-  return Object.values(state.tasks).filter(task => ['pending', 'running', 'retry'].includes(task.state)).length;
-}
 function assertCapacity(state: Readonly<ControlState>, config: PluginConfig, bytes: number): void {
-  if (pendingCount(state) >= config.budgets.maxPendingTasks) throw new RuntimeError('retain-queue-full');
+  if (pendingQueueOccupancy(state) >= config.budgets.maxPendingTasks) throw new RuntimeError('retain-queue-full');
   if (inboxBytes(state) + bytes > config.budgets.inboxMaxBytes) throw new RuntimeError('inbox-byte-quota');
 }
 
@@ -164,7 +162,6 @@ export class Ingress {
       const source = this.repository.read().sources[sourceId]!;
       const provenance: Provenance = { complete: true, sourceRefs: [{ sourceId, sourceEpoch: source.sourceEpoch }],
         messageKeys: [message.idempotencyKey], dependencyVersions: [] };
-      const retainTaskId = `retain-${fingerprint(message.idempotencyKey)}`;
       const replyId = randomUUID();
       const result = await this.repository.transact<IngressResult>({
         kind: 'content', fence: this.repository.fence, botId: message.botId, personalityId: persona.id,
@@ -186,20 +183,14 @@ export class Ingress {
           eventTimeMs: message.eventTimeMs, receivedAt, sequence: draft.nextMessageSequence++, snapshotId: snapshot.id,
           bodyHash, text, sanitizedEventJson: eventJson, state: 'active',
         };
-        draft.tasks[retainTaskId] = {
-          taskId: retainTaskId, kind: 'retain', bankKey, snapshotId: snapshot.id, provenance,
-          messageKey: message.idempotencyKey, routeFingerprint: fingerprint(snapshot.routes.retain),
-          state: 'pending', stage: 'ingress_committed', retryCount: 0, nextRunAt: receivedAt,
-          leaseToken: 0, attemptCount: 0, attemptCalls: 0,
-          checkpoint: {}, calls: 0, reservedTokens: 0, failureCodes: [],
-        };
         draft.replies[replyId] = {
+          retainMode: 'round',
           replyId, messageKey: message.idempotencyKey, snapshotId: snapshot.id, bankKey,
           configRevision: observed.revision, authEpoch: draft.authEpoch, bindingRevision: draft.bindingRevision,
           provenance, deadlineAt: receivedAt + config.budgets.onlineDeadlineMs, state: 'pending',
           ...(config.vision.enabled && safe.segments.some(segment => segment.type === 'metadata' && segment.kind === 'image') ? { imageInput: true } : {}),
         };
-        return { status: 'accepted', messageKey: message.idempotencyKey, retainTaskId, replyId };
+        return { status: 'accepted', messageKey: message.idempotencyKey, replyId };
       });
       this.pausedCode = undefined;
       return result;

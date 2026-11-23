@@ -58,7 +58,8 @@ test('tighter nonreply deadline prevents dispatch while sharing the original cum
 });
 
 test('forget scrubs local entity/time indices and rejects metadata-only late restoration', async () => {
-  const { f } = await admitted();
+  const f = await runtimeFixture();
+  await f.admitLegacy();
   const queue = new RetainTaskQueue(f.repository, { now: () => f.now }); const lease = await queue.claimNext(); assert.ok(lease);
   const guard = queue.guard(lease); const task = f.repository.read().tasks[lease.taskId]!;
   const service = new InMemoryKnowledge();

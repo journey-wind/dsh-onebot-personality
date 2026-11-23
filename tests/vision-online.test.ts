@@ -58,7 +58,8 @@ async function fixture(options: { enabled?: boolean; supported?: boolean; missin
     } });
   let imageEpoch: object = Object.freeze({});
   const caller = new StageCaller(llm, 131_072, () => imageEpoch);
-  const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async () => { throw new Error('unexpected recall'); } }, caller, outbox, {
+  const pipeline = new OnlinePipeline(f.repository, policy, { retrieve: async key => ({ evidence: [],
+    scope: await policy.captureScope(key), mode: 'local-lexical', estimatedTokens: 15, tokenBudget: 4096, candidateCount: 0 }) }, caller, outbox, {
     signal: signal.signal, now: () => f.now,
     ...(options.generateDshReply ? { generateDshReply: options.generateDshReply } : {}),
     beforeCall: async (_snapshot, stage) => { reservations.push(stage); },
@@ -114,12 +115,12 @@ test('vision routes only current images to reply and retains no visual reply exp
   assert.ok(recent.every(entry => entry.role !== 'assistant'));
 });
 
-test('disabled vision leaves original text path and experience unchanged', async () => {
+test('disabled vision leaves the original text path and seals a text round', async () => {
   const s = await fixture({ enabled: false });
   const result = await s.pipeline.run(s.replyId);
   assert.equal(result.state, 'completed'); assert.equal(result.imageInput, undefined); assert.equal(s.processed, 0);
   assert.ok(s.calls.every(call => call.messages.every(message => message.content.every(item => item.type !== 'image'))));
-  assert.equal(Object.values(s.f.repository.read().tasks).filter(task => task.kind === 'experience').length, 1);
+  assert.equal(Object.values(s.f.repository.read().tasks).filter(task => task.kind === 'round-retain').length, 1);
 });
 
 for (const options of [{ supported: false }, { missing: true }]) {
