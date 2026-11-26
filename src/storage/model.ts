@@ -162,7 +162,10 @@ export const emotionSchema = z.union([
   z.object({ kind: z.literal('中性') }).strict(),
   z.object({ kind: z.literal('画像'), intensity: z.enum(['弱', '中', '强']),
     scores: z.partialRecord(z.enum(emotionNames), positive.max(100)) }).strict()
-    .refine(value => Object.values(value.scores).reduce((sum, score) => sum + score, 0) === 100),
+    .refine(value => {
+      const total = Object.values(value.scores).reduce((sum, score) => sum + score, 0);
+      return total > 0 && total <= 100;
+    }),
 ]);
 export const opinionSchema = z.object({
   text: z.string().trim().min(1).max(4096), opinionAt: eventTimestamp,

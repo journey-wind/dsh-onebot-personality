@@ -240,15 +240,18 @@ const neutralQuote = 'I feel calm about the test run.';
 const joyQuote = 'I am delighted that the test run succeeded.';
 const neutral = { kind: '中性' };
 const profile = { kind: '画像', intensity: '强', scores: { 快乐: 100 } };
+const partialProfile = { ...profile, scores: { 快乐: 70 } };
 for (const [label, expression, emotion, emotionEvent, emotionQuote, expected] of [
   ['explicit neutral', neutralQuote, neutral, 2, neutralQuote, neutral],
-  ['explicit profile', joyQuote, profile, 2, joyQuote, profile],
+  ['profile totaling 100', joyQuote, profile, 2, joyQuote, profile],
+  ['profile totaling less than 100', joyQuote, partialProfile, 2, joyQuote, partialProfile],
   ['absent', replyText, undefined, undefined, undefined, undefined],
   ['inferred neutral without quote', replyText, neutral, 2, undefined, undefined],
   ['user-only neutral', neutralQuote, neutral, 1, neutralQuote, undefined],
   ['fabricated neutral quote', replyText, neutral, 2, neutralQuote, undefined],
   ['fabricated profile quote', replyText, profile, 2, joyQuote, undefined],
-  ['incorrect score total', joyQuote, { ...profile, scores: { 快乐: 99 } }, 2, joyQuote, undefined],
+  ['score total above 100', joyQuote, { ...profile, scores: { 快乐: 100, 惊讶: 1 } }, 2, joyQuote, undefined],
+  ['empty profile', joyQuote, { ...profile, scores: {} }, 2, joyQuote, undefined],
 ] as const) {
   test(`opinion emotion: ${label}`, async () => {
     const f = await fixture(); const round = await f.addRound(messageText, expression);

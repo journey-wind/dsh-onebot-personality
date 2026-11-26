@@ -597,8 +597,8 @@ export class OnlinePipeline {
         ? { ...plan, queries: [...new Set([...visualQueries, ...plan.queries])].slice(0, 8) } : plan;
       const literal = (): RecallPlan => ({ queries: inputMessages.map(item => boundedQuery(item.text!)).filter(Boolean).slice(0, 8) });
       const plannerData = { current: currentData(true), recent: recentData(), timeZone: snapshot.memory.timeZone };
-      const initialPlan = decision.mode === 'chat' ? literal() : withVisualQueries(await quality<RecallPlan>('recall', 'recall-plan',
-        () => this.caller.structured('recall', PLANNER, plannerData, parsePlan, context('recall')), literal));
+       const initialPlan = decision.mode === 'chat' ? literal() : withVisualQueries(await quality<RecallPlan>('recall', 'recall-plan',
+          () => this.caller.structured('recall', PLANNER, plannerData, parsePlan, context('recall')), literal));
       // Plan all search terms before any model sees opinions. Reserve calls for digest, reflect and reply.
       const supplemental = decision.mode === 'reflect' && snapshot.budgets.reflectMaxRecallRounds > 1
         && budget.calls + 3 < budget.maxCalls && this.now() < nonReplyDeadline
